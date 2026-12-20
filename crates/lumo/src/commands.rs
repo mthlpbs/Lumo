@@ -43,7 +43,6 @@ pub enum FolderPick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     OpenAdBlocking,
-    PrepareAdBlocking,
     ChoosePhoneDownloadDirectory,
     PreviewFocusSpotlight,
     SearchBrowserMenu(lumo_core::geom::Point),
@@ -60,14 +59,13 @@ pub enum Command {
     NavigateSearchWeb(String),
     ToggleSearchKeepOpen,
     ToggleSearchResume,
-    Ai(crate::ai::Action),
     SelectAiSite(Option<crate::ai_sites::Site>),
     OpenAiWindow,
     ReturnAiToIsland,
     CloseAi,
     ToggleAiKeepOpen,
-    ToggleAiResume,
-    AiHeight(f32),
+    ToggleAiMobile,
+    ReloadAi,
     Media(MediaCmd),
     ChooseMusicDirectory,
     ChooseLyricsDownloadDirectory,
@@ -97,6 +95,8 @@ pub enum Command {
     SaveSettings,
     /// Open or restore the standalone Settings window.
     OpenSettings,
+    TestEyes,
+    EyeSettings,
     OpenUpdateSettings,
     CheckUpdates,
     OpenLyricsWindow,

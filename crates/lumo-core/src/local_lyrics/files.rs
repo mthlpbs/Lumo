@@ -28,7 +28,7 @@ pub fn find(root:&Path,title:&str,artist:&str,album:&str,live:impl Fn()->bool,
             let Ok(entry)=entry else{continue};let path=entry.path();
             let Ok(meta)=fs::symlink_metadata(&path) else{continue};if linked(&meta){continue;}
             if meta.is_dir(){if depth<MAX_DEPTH{pending.push((path,depth+1));}continue;}
-            if !meta.is_file() || extension(&path)!=Some(2){continue;}
+            if !meta.is_file() || extension(&path)!=Some(3){continue;}
             let Some(stem)=path.file_stem().and_then(|s|s.to_str()) else{continue};
             let raw=name_key(stem);let key=stem_key(stem);
             if expected_rating.zip(rating(stem)).is_some_and(|(expected,found)|expected!=found){continue;}

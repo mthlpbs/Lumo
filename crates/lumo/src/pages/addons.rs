@@ -36,6 +36,20 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
         super::settings::draw_switch(ui.c, switch, st.settings.addon_on(addon.id), st.accent);
         ui.c.text(addon.blurb, Rect::new(cell.x + INSET, cell.y + 30.0, cell.w - 2.0 * INSET, 30.0), &TextStyle::footnote().color(palette::TEXT_DIM).wrap().top());
     }
+    let cell=Rect::new(area.right()-width,area.y+HEIGHT+GAP,width,HEIGHT);
+    let switch=Rect::new(cell.right()-INSET-30.,cell.y+7.,30.,18.);
+    let open=ui.button(wid("addons.eye.settings"),cell);
+    let toggle=ui.button(wid("addons.eye.toggle"),switch.inset(-6.,-6.));
+    if toggle.clicked {
+        st.settings.eyes.enabled=!st.settings.eyes.enabled;
+        st.cmd(Command::SaveSettings);
+    } else if open.clicked {
+        st.cmd(Command::EyeSettings);
+    }
+    if open.hovered || toggle.hovered {ui.c.fill_rrect(cell,9.,Color::white(0.06));}
+    ui.c.text("Eye protector",Rect::new(cell.x+INSET,cell.y+4.,width-54.,24.),&TextStyle::body());
+    super::settings::draw_switch(ui.c,switch,st.settings.eyes.enabled,st.accent);
+    ui.c.text("Breaks and sounds  ›",Rect::new(cell.x+INSET,cell.y+30.,width-16.,30.),&TextStyle::footnote().color(palette::TEXT_DIM).top());
     ui.c.fill_rect(Rect::new(area.center().x - 0.5, area.y + 8.0, 1.0, HEIGHT - 16.0), palette::BORDER);
 }
 
@@ -57,9 +71,7 @@ mod tests {
     #[test]
     fn ai_switch_keeps_configuration_across_disable_and_reload() {
         let mut st = AppState::new(Settings::default(), Store::default());
-        st.settings.ai.default_model = "saved/model".into();
-        st.settings.ai.models_url = "https://example.org/models".into();
-        st.settings.ai.reasoning_efforts.insert("saved/model".into(), "high".into());
+        st.settings.ai.last_site = "claude".into();
         let config = st.settings.ai.clone();
         assert!(!st.ai_on());
         toggle(&mut st, "ai");

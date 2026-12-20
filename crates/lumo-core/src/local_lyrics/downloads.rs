@@ -13,20 +13,19 @@ fn header(text: &str) -> String {
 /// nothing. The caller keeps showing lyrics even when a folder is unavailable.
 pub fn save(root: &Path, song_file:&Path, artist: &str, title: &str, lyrics: &Lyrics) -> io::Result<Option<PathBuf>> {
     if title.trim().is_empty() || lyrics.is_empty() {return Ok(None);}
-    if super::extension(song_file)!=Some(2) || !fs::symlink_metadata(song_file).is_ok_and(|m|m.is_file() && !super::linked(&m)) {return Ok(None);}
+    if super::extension(song_file)!=Some(3) || !fs::symlink_metadata(song_file).is_ok_and(|m|m.is_file() && !super::linked(&m)) {return Ok(None);}
     let sidecar=song_file.with_extension("lrc");
     let Some(name)=sidecar.file_name() else{return Ok(None);};
     let path=root.join(name);
     let mut text=format!("[ar:{}]\n[ti:{}]\n[re:Lumo LRCLIB]\n",header(artist),header(title));
-    for line in &lyrics.lines {
-        if lyrics.synced {
+    if lyrics.synced {
+        for line in &lyrics.lines {
             if !line.time_s.is_finite() || line.time_s<0.0 {return Err(invalid("Invalid lyric timestamp."));}
-            let ms=(line.time_s*1000.0).round().min(u64::MAX as f64) as u64;
-            text.push_str(&format!("[{:02}:{:02}.{:03}]",ms/60000,ms/1000%60,ms%1000));
         }
-        text.push_str(&line.text.replace('\r',""));text.push('\n');
-        if text.len() as u64>MAX_FILE_BYTES {return Err(invalid("Downloaded lyrics exceed 1 MB."));}
     }
+    text.push_str(&lyrics.to_enhanced_lrc().replace('\r', ""));
+    text.push('\n');
+    if text.len() as u64>MAX_FILE_BYTES {return Err(invalid("Downloaded lyrics exceed 1 MB."));}
     let mut file=match OpenOptions::new().write(true).create_new(true).open(&path) {
         Ok(file)=>file,
         Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>return Ok(None),

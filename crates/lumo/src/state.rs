@@ -117,8 +117,6 @@ pub struct Hud {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoticeAction {
     OpenPage(PageKind),
-    /// Open the exact completed chat, independent of the current activity.
-    OpenAiReply(u64),
     OpenAiSite(crate::ai_sites::Site),
     /// Open Focus and start the (idle) timer.
     StartFocus,
@@ -154,7 +152,7 @@ pub struct Notice {
 impl Notice {
     /// An unread reply waits for an explicit open/dismiss, without a timer.
     pub fn is_ai_reply(&self) -> bool {
-        matches!(self.action,Some(NoticeAction::OpenAiReply(_)|NoticeAction::OpenAiSite(_)))
+        matches!(self.action, Some(NoticeAction::OpenAiSite(_)))
     }
 }
 
@@ -271,7 +269,6 @@ impl PhoneDrop {
 /// Transient per-page UI state (scroll offsets, text being typed, …).
 #[derive(Clone, Debug, Default)]
 pub struct PageUiState {
-    pub web: crate::web_settings::Editor,
     pub choosing_music_dir: bool,
     pub choosing_lyrics_dir: bool,
     pub choosing_phone_dir: bool,
@@ -350,6 +347,7 @@ pub struct ForegroundApp {
 }
 
 pub struct AppState {
+    pub eye_status:(u32,bool,bool),
     pub closed_view:lumo_core::settings::ClosedView,
     pub search: crate::search::State,
     pub ai: crate::ai::State,
@@ -439,6 +437,7 @@ impl AppState {
 
     pub fn new(settings: Settings, mut store: Store) -> Self {
         lumo_core::pinned_sites::sanitize(&mut store.pinned_sites);
+        lumo_core::web_apps::sanitize(&mut store.web_apps);
         lumo_core::search::sanitize_pins(&mut store.search_pins);
         store.search_usage.retain(|id,_|!id.starts_with("file:"));
         let pomodoro = Pomodoro::new(settings.pomodoro.clone());
@@ -454,6 +453,7 @@ impl AppState {
             settings,
             foreground_app: None,
             store,
+            eye_status:(0,false,false),
             now: 0.0,
             local: LocalDateTime::default(),
             unix: 0,

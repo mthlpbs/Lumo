@@ -679,6 +679,102 @@ impl<'a, 'g> Ui<'a, 'g> {
     }
 }
 
+/// Draw a passive action hint on the current surface. No window, timer, focus
+/// change or idle work; mouse movement already asks the host to repaint.
+pub fn tooltip(ui: &mut Ui, content: &str, area: Rect) {
+    if content.is_empty() || area.w <= 0.0 || area.h <= 0.0 {
+        return;
+    }
+    let style = TextStyle::new(12.0).top().wrap();
+    let bounds = ui.c.bounds().inset(8.0, 8.0);
+    let width = area.w.min(bounds.w).max(1.0);
+    let height = (ui.c.measure(content, &style, (width - 24.0).max(1.0)).1 + 12.0)
+        .min(area.h)
+        .min(bounds.h);
+    let r = Rect::new(
+        area.x.clamp(bounds.x, (bounds.right() - width).max(bounds.x)),
+        area.y.clamp(bounds.y, (bounds.bottom() - height).max(bounds.y)),
+        width,
+        height,
+    );
+    ui.c.fill_rrect(r, 8.0, Color::rgba(0.16, 0.16, 0.17, 1.0));
+    ui.c.stroke_rrect(r.inset(0.5, 0.5), 8.0, Color::white(0.12), 1.0);
+    ui.c.text(content, r.inset(12.0, 6.0), &style.color(palette::TEXT));
+}
+
+/// Route Win32 keydown events to an active [`Input`] text field.
+pub fn text_key(input: &mut Input, hwnd: windows::Win32::Foundation::HWND, wp: windows::Win32::Foundation::WPARAM) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    unsafe {
+        let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+        if ctrl && wp.0 == b'A' as usize {
+            input.keys.push(KeyInput::SelectAll);
+            return;
+        }
+        if ctrl && matches!(wp.0, x if x == b'C' as usize || x == b'X' as usize) {
+            input.keys.push(if wp.0 == b'C' as usize {
+                KeyInput::Copy
+            } else {
+                KeyInput::Cut
+            });
+            return;
+        }
+        if ctrl && wp.0 == b'V' as usize {
+            paste_text(input, hwnd);
+            return;
+        }
+        let key = match VIRTUAL_KEY(wp.0 as u16) {
+            VK_BACK => Some(KeyInput::Backspace),
+            VK_DELETE => Some(KeyInput::Delete),
+            VK_LEFT => Some(if shift { KeyInput::SelectLeft } else { KeyInput::Left }),
+            VK_RIGHT => Some(if shift { KeyInput::SelectRight } else { KeyInput::Right }),
+            VK_HOME => Some(if shift { KeyInput::SelectHome } else { KeyInput::Home }),
+            VK_END => Some(if shift { KeyInput::SelectEnd } else { KeyInput::End }),
+            VK_RETURN => Some(if shift { KeyInput::Char('\n') } else { KeyInput::Enter }),
+            VK_ESCAPE => Some(KeyInput::Escape),
+            VK_TAB => {
+                input.focused = None;
+                None
+            }
+            _ => None,
+        };
+        if let Some(k) = key {
+            input.keys.push(k);
+        }
+    }
+}
+
+/// Paste plain clipboard text into an active [`Input`] text field.
+pub fn paste_text(input: &mut Input, hwnd: windows::Win32::Foundation::HWND) {
+    if let Some(s) = crate::services::clipboard::read_text(hwnd) {
+        input.keys.extend(
+            s.chars()
+                .take(16000)
+                .filter(|c| !c.is_control() || *c == '\n')
+                .map(KeyInput::Char),
+        );
+    }
+}
+
+/// Handle a UTF-16 `WM_CHAR` code unit (including surrogate pairs).
+pub fn push_char(input: &mut Input, u: u32) {
+    let ch = if (0xD800..0xDC00).contains(&u) {
+        input.high_surrogate = Some(u as u16);
+        None
+    } else if (0xDC00..0xE000).contains(&u) {
+        input.high_surrogate.take().and_then(|h| {
+            char::decode_utf16([h, u as u16]).next().and_then(|r| r.ok())
+        })
+    } else {
+        input.high_surrogate = None;
+        char::from_u32(u)
+    };
+    if let Some(c) = ch.filter(|c| !c.is_control()) {
+        input.keys.push(KeyInput::Char(c));
+    }
+}
+
 #[cfg(test)]
 mod caret_tests {
     use super::*;

@@ -18,6 +18,8 @@
 //! When nothing changes the worker sleeps in a blocking `recv` (zero CPU).
 
 use crate::commands::MediaCmd;
+use std::sync::atomic::{AtomicBool,Ordering as AtomicOrder};
+pub static VIDEO_PLAYING: AtomicBool = AtomicBool::new(false);
 use crate::events::{AppEvent, EventSink};
 use crate::services::applemusic_ui::AppleMusicUi;
 use crate::state::MediaSession;
@@ -96,6 +98,7 @@ impl MediaService {
     }
 
     /// Queue a transport command; never blocks.
+    pub fn eye_break(&self, starting:bool) { let _=self.tx.send(Msg::EyeBreak(starting)); }
     pub fn send(&self, cmd: MediaCmd) {
         let _ = self.tx.send(Msg::Cmd(cmd));
     }
@@ -112,6 +115,7 @@ impl Drop for MediaService {
 #[derive(Clone, Debug)]
 enum Msg {
     Cmd(MediaCmd),
+    EyeBreak(bool),
     SessionsChanged,
     CurrentChanged,
     /// Session events carry our id for the session they were registered on.
@@ -325,6 +329,7 @@ impl Drop for Tracked {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Meta {
+    video: bool,
     app_id: String,
     app_name: String,
     music_source: Option<nowplaying::MusicSource>,
@@ -434,6 +439,7 @@ struct Worker {
     sessions: Vec<Tracked>,
     mgr: Option<ManagerSub>,
     next_sid: u64,
+    eye_paused: Option<(u64,String,String)>,
     chosen: Option<u64>,
 
     // Chosen-session cache.
@@ -479,6 +485,7 @@ impl Worker {
             sessions: Vec::new(),
             mgr: None,
             next_sid: 1,
+            eye_paused: None,
             chosen: None,
             meta: None,
             thumb: None,
@@ -545,6 +552,7 @@ impl Worker {
 
     fn on_msg(&mut self, msg: Msg) {
         match msg {
+            Msg::EyeBreak(starting) => self.eye_break(starting),
             Msg::Cmd(c) => self.command(c),
             Msg::SessionsChanged => {
                 self.dirty.sessions = true;
@@ -844,7 +852,7 @@ impl Worker {
                     }
                     let (artist, album) = nowplaying::artist_album(&app_id, p.artist, p.album);
                     let music_source = nowplaying::music_source(&app_id, &app_name, p.audio);
-                    self.meta = Some(Meta { app_id, app_name, music_source, title: p.title, artist, album });
+                    self.meta = Some(Meta { video:p.audio==Some(false), app_id, app_name, music_source, title: p.title, artist, album });
                     self.thumb = p.thumb;
                     self.props_retries = 0;
                     fresh_props = true;
@@ -952,6 +960,7 @@ impl Worker {
 
     fn publish(&mut self, caps: Caps, mut timeline: Timeline, fresh_props: bool, explicit_props: bool, force: bool) {
         let Some(meta) = self.meta.clone() else { return };
+        VIDEO_PLAYING.store(meta.video && meta.music_source.is_none() && timeline.playing,AtomicOrder::Relaxed);
         if meta.title.is_empty() {
             self.show_nothing();
             return;
@@ -1024,6 +1033,7 @@ impl Worker {
     }
 
     fn show_nothing(&mut self) {
+        VIDEO_PLAYING.store(false,AtomicOrder::Relaxed);
         if let Some(shown) = self.shown.take() {
             self.hidden_meta = Some(shown.meta);
             self.sink.send(AppEvent::Media(None));
@@ -1063,6 +1073,24 @@ impl Worker {
     }
 
     // -------------------------------------------------------------- commands
+
+    fn eye_break(&mut self, starting:bool) {
+        let prior=self.eye_paused.take();
+        let Some(id)=(if starting {self.chosen} else {prior.as_ref().map(|p|p.0)}) else{return};
+        let Some(i)=self.index_of(id) else{return};
+        let session=&self.sessions[i].session;
+        let Ok(p)=read_props(session) else{return};
+        if p.audio!=Some(false) || p.title.is_empty(){return;}
+        let key=(id,p.title,p.artist);
+        if starting {
+            if self.meta.as_ref().is_some_and(|m|m.video && m.music_source.is_none() && m.title==key.1)
+                && playback_status(session)==PlaybackStatus::Playing && matches!(run_bool(session.TryPauseAsync()),Ok(true)){
+                self.eye_paused=Some(key);
+            }
+        } else if prior.as_ref()==Some(&key) && playback_status(session)==PlaybackStatus::Paused {
+            let _=run_bool(session.TryPlayAsync());
+        }
+    }
 
     fn command(&mut self, cmd: MediaCmd) {
         let Some(i) = self.chosen.and_then(|sid| self.index_of(sid)) else { return };
@@ -1195,7 +1223,7 @@ fn read_props(session: &Session) -> Result<Props, OpErr> {
         use windows::Media::MediaPlaybackType;
         match kind {
             MediaPlaybackType::Music => Some(true),
-            MediaPlaybackType::Video | MediaPlaybackType::Image => Some(false),
+            MediaPlaybackType::Video => Some(false),
             _ => None,
         }
     });
@@ -1455,7 +1483,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let (commands, _) = std::sync::mpsc::channel();
         let mut worker = Worker::new(EventSink::new(tx, crate::events::SendHwnd(0)), commands);
-        worker.meta = Some(Meta { app_id: "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic".into(), app_name: "Media Player".into(),
+        worker.meta = Some(Meta { video:false, app_id: "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic".into(), app_name: "Media Player".into(),
             music_source: Some(nowplaying::MusicSource::Local), title: "First song".into(), artist: "Test artist".into(), album: "Test album".into() });
         (worker, rx)
     }

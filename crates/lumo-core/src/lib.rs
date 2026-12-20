@@ -9,8 +9,6 @@
 
 pub mod addons;
 pub mod ai;
-pub mod ai_reasoning;
-pub mod markdown;
 pub mod applemusic;
 pub mod cliphist;
 pub mod datetime;
@@ -45,5 +43,7 @@ pub mod ttml;
 pub mod update;
 pub mod urlenc;
 pub mod web;
+pub mod web_apps;
+pub mod word_lyrics;
 pub mod adblocking;
 pub mod pinned_sites;

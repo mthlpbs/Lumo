@@ -233,7 +233,7 @@ fn draw_session(ui: &mut Ui, st: &mut AppState, area: Rect, a: &mut Anim, fr: &F
         let lead=lumo_core::nowplaying::lyrics_lead_s(&m.app_id)+f64::from(st.settings.lyrics_offset_ms)/1000.0;
         let seek=preview.map(|p|lumo_core::timeline::PendingSeek::new(p,now)).or(st.media_pending_seek);
         let pos=a.clock.tick_with_seek(now,preview.unwrap_or(pos)+lead,playing&&has_dur,tl.rate,seek);
-        let ctx=classic::LyricsCtx{now,pos,seek,live:playing&&has_dur&&!st.power.saver,can_seek:m.can_seek,scale,track_key:&m.track_key,pronounce:st.settings.lyrics_pronunciation};
+        let ctx=classic::LyricsCtx{now,pos,seek,live:playing&&has_dur&&!st.power.saver,can_seek:m.can_seek,scale,track_key:&m.track_key,pronounce:st.settings.lyrics_pronunciation,word_by_word:st.settings.lyrics_word_by_word};
         anim|=classic::draw_lyrics(ui,&st.lyrics,&mut st.ui,col,a,fr,&ctx,&mut acts).animating;
     }
 

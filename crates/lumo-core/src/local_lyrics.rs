@@ -74,18 +74,19 @@ fn stem_key(s: &str) -> String {
 
 fn extension(path: &Path) -> Option<u8> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "lrc" => Some(0),
-        "txt" | "lyrics" => Some(1),
-        "mp3" | "flac" | "m4a" | "m4b" | "mp4" | "ogg" | "oga" | "opus" | "aac" | "wma" | "wav" | "aif" | "aiff" | "ape" | "wv" => Some(2),
+        "ttml" => Some(0),
+        "lrc" => Some(1),
+        "txt" | "lyrics" => Some(2),
+        "mp3" | "flac" | "m4a" | "m4b" | "mp4" | "ogg" | "oga" | "opus" | "aac" | "wma" | "wav" | "aif" | "aiff" | "ape" | "wv" => Some(3),
         _ => None,
     }
 }
 
 /// Load one explicitly selected lyric file, with UTF-8 or BOM-marked UTF-16.
-/// Timestamped LRC stays synced; plain text keeps its stanza breaks.
+/// Timestamped TTML/LRC stays synced; plain text keeps its stanza breaks.
 pub fn load_file(path: &Path) -> io::Result<LocalLyrics> {
-    let format = extension(path).ok_or_else(|| invalid("Choose an .lrc, .txt or .lyrics file."))?;
-    if format==2 { return load_embedded_file(path)?.ok_or_else(||invalid("No embedded lyrics found in this song.")); }
+    let format = extension(path).ok_or_else(|| invalid("Choose a .ttml, .lrc, .txt or .lyrics file."))?;
+    if format==3 { return load_embedded_file(path)?.ok_or_else(||invalid("No embedded lyrics found in this song.")); }
     let file = File::open(path)?;
     if file.metadata()?.len() > MAX_FILE_BYTES {
         return Err(invalid("The lyric file is larger than 1 MB."));
@@ -96,7 +97,11 @@ pub fn load_file(path: &Path) -> io::Result<LocalLyrics> {
         return Err(invalid("The lyric file is larger than 1 MB."));
     }
     let text = decode(&bytes)?;
-    let lyrics = if format == 0 { parse_lrc(&text) } else { Lyrics::plain(&text) };
+    let lyrics = match format {
+        0 => crate::ttml::parse_ttml(&text),
+        1 => parse_lrc(&text),
+        _ => Lyrics::plain(&text),
+    };
     if lyrics.is_empty() {
         return Err(invalid("The selected file contains no lyrics."));
     }
@@ -217,7 +222,7 @@ pub fn lookup_with(root: &Path, title: &str, artist: &str, album: &str, live: im
     let mut last_error = None;
     for (_, format, path) in candidates {
         if !live() { return Err(io::ErrorKind::Interrupted.into()); }
-        match if format==2 {embedded(&path)} else {load_file(&path).map(Some)} {
+        match if format==3 {embedded(&path)} else {load_file(&path).map(Some)} {
             Ok(Some(found)) => return Ok(Some(found)),
             Ok(None) => {},
             Err(e) => last_error = Some(e),

@@ -1,8 +1,13 @@
-//! Brave's adblock-rust engine. Built only for opted-in embedded web views;
-//! there is no handwritten rule parser and no bundled filter-list body.
+//! Brave's adblock-rust engine built directly into Lumo core with compressed
+//! EasyList, EasyPrivacy and noop/redirect resources. Decompressed and
+//! compiled lazily on first embedded web view creation; zero cost at rest.
 use adblock::{lists::{FilterSet, ParseOptions}, request::Request, resources::Resource};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
+
+const CORE_EASYLIST_ZLIB: &[u8] = include_bytes!("../data/adblock/easylist.zlib");
+const CORE_EASYPRIVACY_ZLIB: &[u8] = include_bytes!("../data/adblock/easyprivacy.zlib");
+const CORE_RESOURCES_ZLIB: &[u8] = include_bytes!("../data/adblock/resources.zlib");
 
 pub struct Engine(adblock::Engine);
 pub const DOCUMENT:u32=1;
@@ -34,6 +39,19 @@ fn kind(kind:u32)->&'static str {
     match kind {DOCUMENT=>"document",SUBDOCUMENT=>"subdocument",SCRIPT=>"script",IMAGE=>"image",STYLESHEET=>"stylesheet",FONT=>"font",MEDIA=>"media",XHR=>"xmlhttprequest",PING=>"ping",_=>"other"}
 }
 impl Engine {
+    /// Build the embedded core ad-blocking engine (EasyList + EasyPrivacy + resources).
+    pub fn core_default() -> Result<Self, String> {
+        let inflate = |data: &[u8], name: &str| -> Result<String, String> {
+            let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(data)
+                .map_err(|e| format!("Failed to unpack core {name}: {e:?}"))?;
+            String::from_utf8(bytes)
+                .map_err(|e| format!("Invalid UTF-8 in core {name}: {e}"))
+        };
+        let easylist = inflate(CORE_EASYLIST_ZLIB, "EasyList")?;
+        let easyprivacy = inflate(CORE_EASYPRIVACY_ZLIB, "EasyPrivacy")?;
+        let resources = inflate(CORE_RESOURCES_ZLIB, "resources")?;
+        Self::from_lists([easylist, easyprivacy], &resources)
+    }
     pub fn from_lists(texts:impl IntoIterator<Item=String>, resources:&str)->Result<Self,String> {
         let mut set=FilterSet::new(false);
         for text in texts {set.add_filter_list(text,ParseOptions::default());}
@@ -101,5 +119,15 @@ mod tests {
         let e=Engine::from_lists(["example.test##+js(fixture, true)".into()],resources).unwrap();
         let c=e.cosmetics("https://example.test/",&[],&[],true);
         assert!(c.scriptlets.contains("window.__fixture=true"));
+    }
+    #[test]
+    fn core_default_blocks_real_ads_and_trackers_without_external_files(){
+        let e=Engine::core_default().expect("embedded core adblock engine must build");
+        assert!(e.blocked("https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js","https://news.example.com/",SCRIPT));
+        assert!(e.blocked("https://www.google-analytics.com/analytics.js","https://news.example.com/",SCRIPT));
+        assert!(e.blocked("https://ad.doubleclick.net/ddm/ad.js","https://news.example.com/",SCRIPT));
+        assert!(!e.blocked("https://example.com/","https://example.com/",DOCUMENT));
+        let c=e.cosmetics("https://example.com/",&["ad-banner".into()],&[],true);
+        assert!(!c.selectors.is_empty());
     }
 }

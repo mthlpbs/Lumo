@@ -30,9 +30,36 @@ pub struct Config {
     pub chat_sites: Vec<ChatSite>,
     #[serde(alias="filtering")]
     pub adblocking: bool,
+    pub last_device: crate::web_apps::DeviceConfig,
+    pub custom_devices: Vec<crate::web_apps::DeviceConfig>,
+    pub last_url: String,
+    pub always_on_top: bool,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub quickball_side: crate::web_apps::QuickballSide,
+    pub quickball_y: f32,
+    pub alerts: bool,
+    pub badge: u8,
+    #[serde(default)]
+    pub reset_legacy_notification_denies: bool,
 }
 impl Default for Config {
-    fn default()->Self {Self{chat_sites:default_sites(),adblocking:false}}
+    fn default() -> Self {
+        Self {
+            chat_sites: default_sites(),
+            adblocking: true,
+            last_device: crate::web_apps::DeviceConfig::desktop(),
+            custom_devices: Vec::new(),
+            last_url: String::new(),
+            always_on_top: true,
+            window_x: None,
+            window_y: None,
+            quickball_side: crate::web_apps::QuickballSide::Right,
+            quickball_y: 0.42,
+            alerts:true, badge:2,
+            reset_legacy_notification_denies: false,
+        }
+    }
 }
 /// Explicit HTTP(S) addresses only. Exclude credentials and ambiguous hosts.
 pub fn valid_url(url: &str) -> bool {
@@ -77,8 +104,20 @@ pub fn valid_url(url: &str) -> bool {
 }
 impl Config {
     pub fn sanitize(&mut self) {
-        self.chat_sites=default_sites();
-
+        self.chat_sites = default_sites();
+        self.last_device.sanitize();
+        for d in &mut self.custom_devices {
+            d.kind = crate::web_apps::DeviceKind::Custom;
+            d.sanitize();
+        }
+        self.custom_devices.truncate(crate::web_apps::MAX_CUSTOM_DEVICES);
+        if !self.last_url.is_empty() && !valid_url(&self.last_url) {
+            self.last_url.clear();
+        }
+        if !self.quickball_y.is_finite() {
+            self.quickball_y = 0.42;
+        }
+        self.quickball_y = self.quickball_y.clamp(0.04, 0.96);
     }
 }
 

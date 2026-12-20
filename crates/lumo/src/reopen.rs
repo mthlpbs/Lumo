@@ -41,18 +41,13 @@ impl Context {
         // Preserve unfinished input only on the page the person left. A
         // forgotten draft elsewhere must never override an intentional switch.
         let unfinished = match last {
-            PageKind::Ai => !st.ai.full_open && (!st.ai.draft.trim().is_empty()
-                || !st.ai.pending.is_empty() || st.ai.attaching),
             PageKind::Tasks => !st.ui.task_input.trim().is_empty(),
             PageKind::Shelf => st.phone.as_ref().is_some_and(|p| p.holds_island()),
             PageKind::Script => st.script.active,
             _ => false,
         };
-        // Sending hands the task to AI. Waiting for it is background work,
-        // even if Send or a scroll was the last interaction with the page.
-        let can_continue = last != PageKind::Ai || (!st.ai.busy && !st.ai.full_open);
-        let recent = can_continue && self.interaction.is_some_and(|(page, at)|
-            page == last && now >= at && now - at <= CONTINUE_S);
+        let recent = last != PageKind::Ai
+            && self.interaction.is_some_and(|(page, at)| page == last && now >= at && now - at <= CONTINUE_S);
         if unfinished || recent {
             return last;
         }
@@ -110,12 +105,8 @@ mod tests {
     fn unfinished_input_is_resumed_until_explicitly_switching_away() {
         let mut st = music();
         let context = Context::default();
-        st.ai.draft = "Follow up".into();
-        assert_eq!(context.page(&st, 500.0), PageKind::Media,"AI drafts resume only through the AI gesture");
-        st.ai.busy = true;
-        assert_eq!(context.page(&st, 500.0), PageKind::Media, "an AI draft cannot change a normal island opening");
+        assert_eq!(context.page(&st, 500.0), PageKind::Media);
         st.page = PageKind::Tasks;
-        assert_eq!(context.page(&st, 500.0), PageKind::Media, "a hidden AI draft cannot steal focus");
         st.ui.task_input = "Finish this task".into();
         assert_eq!(context.page(&st, 500.0), PageKind::Tasks);
         st.ui.task_input = " \n ".into();
@@ -129,9 +120,6 @@ mod tests {
         context.interacted(PageKind::Ai, 100.0);
         assert_eq!(context.page(&st, 110.0), PageKind::Media);
         assert_eq!(context.page(&st, 191.0), PageKind::Media);
-        st.ai.busy = true;
-        assert_eq!(context.page(&st, 110.0), PageKind::Media);
-        st.ai.busy = false;
         st.ai.full_open = true;
         assert_eq!(context.page(&st, 110.0), PageKind::Media);
         st.ai.full_open = false;
@@ -153,14 +141,12 @@ mod tests {
         assert_eq!(context.page(&st, 100.0), PageKind::Focus);
         st.media = None;
         st.page = PageKind::Ai;
-        st.ai.busy = true;
         assert_eq!(context.page(&st, 100.0), PageKind::Focus);
         st.game.active = true;
         assert_eq!(context.page(&st, 100.0), PageKind::System);
         st.game.active = false;
         st.pomodoro.reset();
         st.settings.set_addon("ai", false);
-        st.ai.draft = "Saved draft".into();
         for page in [PageKind::Ai, PageKind::Clipboard, PageKind::Script, PageKind::Settings] {
             st.page = page;
             assert_eq!(context.page(&st, 100.0), PageKind::Media);

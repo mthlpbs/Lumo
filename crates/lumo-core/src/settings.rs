@@ -60,7 +60,7 @@ pub enum MonitorChoice {
 }
 
 /// Bumped when defaults change in a way existing files should pick up.
-pub const SETTINGS_VERSION: u32 = 8;
+pub const SETTINGS_VERSION: u32 = 10;
 
 fn version_zero() -> u32 {
     0
@@ -75,7 +75,28 @@ pub enum MaximizedRule {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct EyeSettings {
+    pub enabled: bool,
+    pub minutes: u32,
+    pub seconds: u32,
+    pub long_after: u32,
+    pub long_minutes: u32,
+    pub pause_video: bool,
+    pub sound_start: bool,
+    pub sound_rest: bool,
+    pub sound_long: bool,
+}
+impl Default for EyeSettings {
+    fn default() -> Self {
+        Self { enabled:false, minutes:20, seconds:20, long_after:120, long_minutes:15,
+            pause_video:true, sound_start:false, sound_rest:false, sound_long:false }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
+    pub eyes: EyeSettings,
     pub search: crate::search::Config,
     pub ai: crate::ai::Config,
     pub web: crate::web::Config,
@@ -134,6 +155,8 @@ pub struct Settings {
     pub lyrics_download_directory: String,
     /// Romanized pronunciation under Korean and Chinese lyrics.
     pub lyrics_pronunciation: bool,
+    /// Highlight synced lyrics word by word (karaoke sweep) when available.
+    pub lyrics_word_by_word: bool,
     /// Shift synced lyrics: positive shows each line earlier (ms).
     pub lyrics_offset_ms: i32,
     pub hud_volume: bool,
@@ -212,6 +235,7 @@ impl Default for Settings {
             lyrics_auto_save: true,
             lyrics_download_directory: String::new(),
             lyrics_pronunciation: true,
+            lyrics_word_by_word: true,
             lyrics_offset_ms: 0,
             hud_volume: true,
             hud_power: true,
@@ -223,6 +247,7 @@ impl Default for Settings {
             focus_spotlight_color: FocusLightColor::default(),
             start_page: "media".into(),
             remember_page: true,
+            eyes: EyeSettings::default(),
             pomodoro: PomodoroConfig::default(),
             system_history: false,
             addons: BTreeMap::new(),
@@ -338,6 +363,14 @@ impl Settings {
         // it only on click. Normal and snapped windows stay visible.
         if self.settings_version < 8 {
             self.hide_over_maximized = true;
+        }
+        // v9: ad blocking is built into core and enabled by default.
+        if self.settings_version < 9 {
+            self.web.adblocking = true;
+        }
+        // v10: reset legacy auto-denied notification permissions once so sites prompt again.
+        if self.settings_version < 10 {
+            self.web.reset_legacy_notification_denies = true;
         }
         self.settings_version = self.settings_version.max(SETTINGS_VERSION);
         // Legacy overlap-based Step aside is replaced by maximized-app rules.
@@ -572,8 +605,10 @@ mod tests {
         assert_eq!(s.sanitized().collapse_delay_ms, 380);
         assert_eq!(Settings::default().sanitized().collapse_delay_ms, 0);
         // A file from a newer Lumo keeps its version.
+        let s: Settings = serde_json::from_str(r#"{"settings_version":11}"#).unwrap();
+        assert_eq!(s.sanitized().settings_version, 11);
         let s: Settings = serde_json::from_str(r#"{"settings_version":9}"#).unwrap();
-        assert_eq!(s.sanitized().settings_version, 9);
+        assert!(s.sanitized().web.reset_legacy_notification_denies);
     }
 
     #[test]

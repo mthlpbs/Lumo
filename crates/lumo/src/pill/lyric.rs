@@ -416,6 +416,7 @@ impl State {
             self.shown = None;
             return None;
         };
+        let vocal_t = self.follow.read.map_or(0.0, |(_, t)| t - LYRIC_LEAD_S);
         let shown = self.show(now, on_screen, i, text, reading_sig(st, i), || reading_at(st, i));
         let line_w = ui.c.measure(&shown.text, &style(), 10_000.0).0;
         let reading_w = shown.reading.as_ref().map_or(0.0, |r| ui.c.measure(r, &reading_style(), 10_000.0).0);
@@ -427,10 +428,21 @@ impl State {
         shown.slot_w = area.w;
         // On battery saver a change is a plain swap: one frame a line, not a
         // fade's worth (the change repeats all song long).
+        let playing = st.media.as_ref().is_some_and(|m| m.is_playing());
+        let active_words = if !st.power.saver && playing && st.settings.lyrics_word_by_word {
+            st.lyrics.lyrics.as_ref().and_then(|l| l.lines.get(i)).filter(|ln| !ln.words.is_empty()).map(|ln| (&ln.words, ln.is_sweeping(vocal_t)))
+        } else {
+            None
+        };
         let k = if st.power.saver { 1.0 } else { ((now - shown.since) / FADE_S) as f32 };
         if k >= 1.0 {
             shown.leaving = None;
-            words(ui.c, &shown.text, shown.reading.as_deref(), area);
+            if let Some((ws, sweeping)) = active_words {
+                words_karaoke(ui.c, &shown.text, shown.reading.as_deref(), area, ws, vocal_t);
+                if sweeping { ui.request_anim(); }
+            } else {
+                words(ui.c, &shown.text, shown.reading.as_deref(), area);
+            }
             return Some(w);
         }
         // Moving lines glide between pixels; at rest they sit on whole pixels.
@@ -441,7 +453,11 @@ impl State {
             let r = Rect::from_center(area.center(), *w, area.h).offset(0.0, gone_dy);
             ui.c.with_alpha(gone_a, |c| words(c, old, old_reading.as_deref(), r));
         }
-        ui.c.with_alpha(come_a, |c| words(c, &shown.text, shown.reading.as_deref(), area.offset(0.0, come_dy)));
+        if let Some((ws, _)) = active_words {
+            ui.c.with_alpha(come_a, |c| words_karaoke(c, &shown.text, shown.reading.as_deref(), area.offset(0.0, come_dy), ws, vocal_t));
+        } else {
+            ui.c.with_alpha(come_a, |c| words(c, &shown.text, shown.reading.as_deref(), area.offset(0.0, come_dy)));
+        }
         ui.c.set_text_snap(snap);
         Some(w)
     }
@@ -464,6 +480,15 @@ fn words(c: &mut Canvas, text: &str, reading: Option<&str>, area: Rect) {
     let reading = reading.filter(|_| area.h >= super::media::H_READS);
     let (line, under) = rows(area, reading.is_some());
     c.text(text, line, &style().center().color(palette::TEXT));
+    if let (Some(reading), Some(under)) = (reading, under) {
+        c.text(reading, under, &reading_style().center().color(palette::TEXT.mul_alpha(READING_ALPHA)));
+    }
+}
+
+fn words_karaoke(c: &mut Canvas, text: &str, reading: Option<&str>, area: Rect, ws: &[lumo_core::lrc::LyricWord], t: f64) {
+    let reading = reading.filter(|_| area.h >= super::media::H_READS);
+    let (line, under) = rows(area, reading.is_some());
+    c.karaoke_text(text, line, &style().center(), palette::TEXT.mul_alpha(0.45), palette::TEXT, ws, t);
     if let (Some(reading), Some(under)) = (reading, under) {
         c.text(reading, under, &reading_style().center().color(palette::TEXT.mul_alpha(READING_ALPHA)));
     }

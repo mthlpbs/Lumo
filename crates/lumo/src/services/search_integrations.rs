@@ -759,7 +759,7 @@ pub fn run_action(target: Target, service_action: Option<bool>, sink: EventSink)
 mod tests {
     #[test]
     fn power_toy_icons_prefer_current_tool_binary_over_legacy_layout() {
-        let root=std::env::temp_dir().join(format!("lumo-toy-icons-{}",crate::ai::next_id()));
+        let root=std::env::temp_dir().join(format!("lumo-toy-icons-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         std::fs::create_dir_all(root.join("WinUI3Apps")).unwrap();
         let modern=root.join("WinUI3Apps/PowerToys.ColorPickerUI.exe");let legacy=root.join("PowerToys.ColorPickerUI.exe");
         std::fs::write(&modern,[]).unwrap();std::fs::write(&legacy,[]).unwrap();

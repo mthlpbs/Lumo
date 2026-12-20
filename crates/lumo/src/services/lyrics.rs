@@ -51,6 +51,9 @@ use pure::{duration_secs, is_fresh, lyrics_for, prune_victims, retry_delay, usab
 const USER_AGENT: &str = concat!("Lumo/", env!("CARGO_PKG_VERSION"), " (+https://github.com/mthlpbs/lumo)");
 const SOURCE: &str = "LRCLIB";
 const APPLE_SOURCE: &str = "Apple Music";
+const WORD_SOURCE: &str = "LyricsPlus";
+const WORD_TIMEOUT: Duration = Duration::from_secs(5);
+const WORD_MAX_BYTES: usize = 256 * 1024;
 /// Minimum gap between two requests to LRCLIB.
 const MIN_GAP: Duration = Duration::from_secs(1);
 /// 429 without a usable `Retry-After`.
@@ -225,7 +228,7 @@ mod routing_tests {
         let path=library.0.join("Paper Boats.mp3");fs::write(&path,audio).unwrap();
         let service=LyricsService{shared:Arc::new(Shared::default())};
         service.request(&session("MusicBee.exe","MusicBee"),Some(library.0.clone()),None, false, true);
-        let mut job=service.shared.lock().pending.take().unwrap();
+        let job=service.shared.lock().pending.take().unwrap();
         let mut worker=worker(&library,service.shared.clone());cache_song(&worker,&job);
         assert_source(worker.lookup(&job),"Embedded lyrics",true);
         assert_source(worker.lookup(&job),"Embedded lyrics",true);
@@ -275,9 +278,41 @@ mod routing_tests {
             assert_eq!(s.music_source, Some(MusicSource::Streaming));
             service.request(&s, Some(library.0.clone()), Some(local.clone()), false, true);
             let job = service.shared.lock().pending.take().unwrap();
-            assert!(job.local_dir.is_none() && job.saved_dir.is_none() && job.lrclib_only);
+            assert!(job.local_dir.is_none() && job.saved_dir.is_none() && !job.lrclib_only);
             cache_song(&worker, &job);
             assert_source(worker.lookup(&job), SOURCE, false);
+        }
+        assert!(worker.client.is_none());
+    }
+
+    #[test]
+    fn cached_word_synced_lyrics_preserve_word_timings_without_network() {
+        let library = Library::new();
+        let service = LyricsService { shared: Arc::new(Shared::default()) };
+        let mut worker = worker(&library, service.shared.clone());
+        let s = session("Spotify.exe", "Spotify");
+        service.request(&s, None, None, false, false);
+        let job = service.shared.lock().pending.take().unwrap();
+        let enhanced = "[00:01.000]<00:01.000>Paper <00:01.500>boats <00:02.000>drift<00:02.800>\n[00:04.000]<00:04.000>Harbor <00:04.600>lights<00:05.200>\n[00:06.000]<00:06.000>Lanterns <00:06.700>glow<00:07.400>\n[00:08.000]<00:08.000>Night <00:08.500>falls<00:09.100>";
+        let record = LrclibRecord {
+            id: 7,
+            track_name: job.query.title.clone(),
+            artist_name: job.query.artist.clone(),
+            album_name: Some(job.query.album.clone()),
+            duration: Some(201.0),
+            instrumental: false,
+            plain_lyrics: None,
+            synced_lyrics: Some(enhanced.into()),
+        };
+        let path = worker.cache_dir.join(format!("wbw-{}.json", lrclib::cache_key(&lrclib::normalize_query(&job.query))));
+        write_cache(&path, &CacheEntry::new(Some(record), crate::clock::unix_now()));
+        match worker.lookup(&job) {
+            Ok(LyricsResult::Found { lyrics, source, .. }) => {
+                assert_eq!(source, WORD_SOURCE);
+                assert!(lyrics.has_word_timings());
+                assert_eq!(lyrics.lines[0].words.len(), 3);
+            }
+            _ => panic!("expected word-synced lyrics from cache"),
         }
         assert!(worker.client.is_none());
     }
@@ -306,7 +341,7 @@ impl LyricsService {
         let saved_dir = local_dir.as_ref().and_then(|dir|download_dir.as_ref().filter(|saved|*saved!=dir)).cloned();
         let mut job = Job {
             id: 0,
-            lrclib_only: s.music_source.is_some(),
+            lrclib_only: false,
             local_dir,
             match_dir,
             saved_dir,
@@ -606,9 +641,11 @@ impl Worker {
         if !self.is_current(job){return Err(Halt::Abandoned);}
         if job.local_dir.is_some() {
             if let Some(audio)=&audio_file {
-                let mut sidecars=vec![audio.with_extension("lrc")];
-                if let Some(name)=audio.with_extension("lrc").file_name() {
-                    for dir in job.local_dir.iter().chain(job.saved_dir.iter()) {sidecars.push(dir.join(name));}
+                let mut sidecars=vec![audio.with_extension("ttml"), audio.with_extension("lrc")];
+                for ext in ["ttml", "lrc"] {
+                    if let Some(name)=audio.with_extension(ext).file_name() {
+                        for dir in job.local_dir.iter().chain(job.saved_dir.iter()) {sidecars.push(dir.join(name));}
+                    }
                 }
                 for path in sidecars {
                     if let Ok(found)=lumo_core::local_lyrics::load_file(&path){return Ok(local_result(found));}
@@ -636,7 +673,10 @@ impl Worker {
                 return Ok(result);
             }
         }
-        let result=self.lookup_lrclib(job, &q)?;
+        let result = match self.lookup_word_online(job, &q)? {
+            Some(word_result) => word_result,
+            None => self.lookup_lrclib(job, &q)?,
+        };
         if self.is_current(job) {
             if let (Some(dir),Some(audio),LyricsResult::Found{lyrics,..})=(&job.save_dir,&audio_file,&result) {
                 let root=if job.match_dir.as_ref()==Some(dir){audio.parent().unwrap_or(dir)}else{dir};
@@ -684,6 +724,76 @@ impl Worker {
                 }
                 // An expired hit still beats asking LRCLIB.
                 Ok(cached.as_ref().and_then(|e| e.record.as_ref()).map(|r| to_result(Some(r), job, APPLE_SOURCE)))
+            }
+        }
+    }
+
+    /// Free no-login word-by-word lyrics source (LyricsPlus v2), with disk
+    /// cache `wbw-<key>.json` storing enhanced LRC. Falls through cleanly on
+    /// miss or when a fresh v3 LRCLIB cache entry is already present offline.
+    fn lookup_word_online(&mut self, job: &Job, q: &TrackQuery) -> Result<Option<LyricsResult>, Halt> {
+        let key = format!("wbw-{}", lrclib::cache_key(q));
+        let path = self.cache_dir.join(format!("{key}.json"));
+        if let Some(entry) = read_cache(&path) {
+            if is_fresh(&entry, crate::clock::unix_now()) {
+                return Ok(entry.record.as_ref().map(|r| to_result(Some(r), job, WORD_SOURCE)));
+            }
+        }
+        // Keep offline cache hits fast and free of network calls.
+        let lrc_path = self.cache_dir.join(format!("{}.json", lrclib::cache_key(q)));
+        if let Some(lrc_entry) = read_cache(&lrc_path) {
+            if lrc_entry.lookup >= CacheEntry::LOOKUP && is_fresh(&lrc_entry, crate::clock::unix_now()) {
+                return Ok(None);
+            }
+        }
+        if !self.is_current(job) {
+            return Err(Halt::Abandoned);
+        }
+        let client = match self.client.take() {
+            Some(c) => c,
+            None => match Client::new(USER_AGENT) {
+                Ok(c) => c,
+                Err(_) => return Ok(None),
+            },
+        };
+        let mut found: Option<lumo_core::lrc::Lyrics> = None;
+        for base in lumo_core::word_lyrics::LYRICSPLUS_ENDPOINTS {
+            if !self.is_current(job) {
+                self.client = Some(client);
+                return Err(Halt::Abandoned);
+            }
+            let url = lumo_core::word_lyrics::lyricsplus_url(base, q);
+            if let Ok(resp) = client.get(&url, WORD_TIMEOUT) {
+                if resp.status == 200 && resp.body.len() <= WORD_MAX_BYTES {
+                    if let Some(lyrics) = lumo_core::word_lyrics::parse_lyricsplus(&resp.body) {
+                        if lyrics.has_word_timings() && lyrics.text_lines() >= 2 {
+                            found = Some(lyrics);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.client = Some(client);
+        match found {
+            Some(lyrics) => {
+                let record = LrclibRecord {
+                    id: 0,
+                    track_name: q.title.clone(),
+                    artist_name: q.artist.clone(),
+                    album_name: Some(q.album.clone()).filter(|a| !a.is_empty()),
+                    duration: (q.duration_s > 0).then_some(f64::from(q.duration_s)),
+                    instrumental: false,
+                    plain_lyrics: Some(lyrics.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")),
+                    synced_lyrics: Some(lyrics.to_enhanced_lrc()),
+                };
+                crate::pinfo!("lyrics {key}: word-synced");
+                self.store(&path, &CacheEntry::new(Some(record.clone()), crate::clock::unix_now()));
+                Ok(Some(to_result(Some(&record), job, WORD_SOURCE)))
+            }
+            None => {
+                self.store(&path, &CacheEntry::new(None, crate::clock::unix_now()));
+                Ok(None)
             }
         }
     }
@@ -1019,9 +1129,9 @@ mod pure {
     impl CacheEntry {
         pub const VERSION: u32 = 1;
         /// Raised whenever the lookup learns to find songs it used to miss
-        /// (2: subtitle tags and "Song - Artist" video titles), so misses
+        /// (3: word-by-word lyrics & Apple Music routing fix), so misses
         /// from an older lookup are asked again instead of kept for 3 days.
-        pub const LOOKUP: u32 = 2;
+        pub const LOOKUP: u32 = 3;
 
         pub fn new(record: Option<LrclibRecord>, now: i64) -> Self {
             Self { v: Self::VERSION, lookup: Self::LOOKUP, fetched_at: now, record }
@@ -1091,7 +1201,7 @@ mod pure {
                 return Some(plain);
             }
         }
-        let lines = l.lines.into_iter().map(|x| LyricLine { time_s: 0.0, text: x.text }).collect();
+        let lines = l.lines.into_iter().map(|x| LyricLine::simple(0.0, x.text)).collect();
         Some(trim_blank_edges(Lyrics { lines, synced: false }))
     }
 

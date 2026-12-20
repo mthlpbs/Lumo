@@ -488,6 +488,8 @@ pub(crate) struct LyricsCtx<'a> {
     pub(crate) track_key: &'a str,
     /// Show the pronunciation pieces (`LyricsState::ruby`) under lines.
     pub(crate) pronounce: bool,
+    /// Highlight lyrics word by word when word timings are available.
+    pub(crate) word_by_word: bool,
 }
 
 #[derive(Default)]
@@ -565,7 +567,7 @@ pub(crate) fn draw_lyrics(
         View::Status { msg, busy } => {
             let pulse = if busy && ctx.live { Some(ctx.now) } else { None };
             draw_status(ui, vp, msg, pulse);
-            if let LyricsStatus::Error(error)=&lyr.status {if ui.hovered(vp){crate::pages::ai::tooltip(ui,error,vp);}}
+            if let LyricsStatus::Error(error)=&lyr.status {if ui.hovered(vp){crate::ui::tooltip(ui,error,vp);}}
         }
         View::Synced(l) => {
             out.synced = true;
@@ -858,6 +860,7 @@ fn draw_synced(
     ui.c.clip(wide);
     // Moving lines glide between pixels; at rest they sit on whole pixels.
     let snap_was = ui.c.set_text_snap(settled);
+    let mut sweeping = false;
     for row in &rows {
         if row.open <= 0.01 {
             // A folded gap.
@@ -917,14 +920,32 @@ fn draw_synced(
                 draw_ruby(ui, a, row.r, row.size_q * RUBY_SIZE, vp.x, y, alpha);
             } else {
                 let ts = lyric_style(row.size_q).color(Color::white(alpha)).top();
-                ui.c.text(row.text, Rect::new(vp.x, y, row.wrap_w, row.lay_h + 2.0), &ts);
+                let line_box = Rect::new(vp.x, y, row.wrap_w, row.lay_h + 2.0);
+                let line_opt = is_line.then(|| &lines[row.r - off]);
+                if let Some(line) = line_opt.filter(|ln| row.r == cur && row.d < 0.35 && !ln.words.is_empty() && ctx.live && ctx.word_by_word) {
+                    let vocal_t = ctx.pos;
+                    ui.c.karaoke_text(
+                        row.text,
+                        line_box,
+                        &ts,
+                        Color::white(alpha * 0.38),
+                        Color::white(alpha),
+                        &line.words,
+                        vocal_t,
+                    );
+                    if line.is_sweeping(vocal_t) {
+                        sweeping = true;
+                    }
+                } else {
+                    ui.c.text(row.text, line_box, &ts);
+                }
             }
             ui.c.restore_transform(m0);
         }
     }
     ui.c.set_text_snap(snap_was);
     ui.c.unclip();
-    !settled
+    !settled || sweeping
 }
 
 fn dots_width(size: f32) -> f32 {

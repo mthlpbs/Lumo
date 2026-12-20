@@ -29,6 +29,23 @@ impl Site {
         Self::Claude,
         Self::Muse,
     ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "chatgpt",
+            Self::Gemini => "gemini",
+            Self::Claude => "claude",
+            Self::Muse => "muse",
+            Self::Perplexity => "perplexity",
+        }
+    }
+    pub fn from_key(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gemini" => Self::Gemini,
+            "claude" => Self::Claude,
+            "muse" => Self::Muse,
+            _ => Self::ChatGpt,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::ChatGpt => "ChatGPT",
@@ -171,167 +188,130 @@ pub fn announce_ready(st: &mut AppState) {
     );
     st.set_notice_inline(crate::state::InlineAction::Hide);
 }
-pub fn toolbar(area: Rect) -> Rect {
-    Rect::new(area.right() - 172.0, area.y + 8.0, 164.0, 38.0)
-}
-pub fn hint_rect(area: Rect) -> Rect {
-    let bar = toolbar(area);
-    Rect::new(bar.x, bar.bottom() + 5.0, bar.w, 28.0)
-}
-pub fn menu_rect(area: Rect, web: bool) -> Rect {
-    let width = 232.0_f32.min(area.w - 16.0);
+pub const BAR_H: f32 = 44.0;
+pub fn web_rect(area: Rect) -> Rect {
     Rect::new(
-        if web {
-            area.right() - width - 8.0
-        } else {
-            area.x
-        },
-        area.y + 48.0,
-        width,
-        (14.0 + (Site::ALL.len() + 1) as f32 * 39.0).min(area.h - 56.0),
+        area.x,
+        area.y + BAR_H,
+        area.w,
+        (area.h - BAR_H).max(1.0),
     )
 }
-pub fn covers(area: Rect, web: bool, menu: bool, hint: bool) -> Vec<Rect> {
-    let mut covers = vec![toolbar(area)];
-    if menu {
-        covers.push(menu_rect(area, web));
-    } else if hint {
-        covers.push(hint_rect(area));
-    }
-    covers
+
+pub fn toolbar(area: Rect) -> Rect {
+    Rect::new(area.x, area.y, area.w, BAR_H)
 }
-pub fn title(ui: &mut Ui, st: &mut AppState, r: Rect) {
-    let response = ui.button(wid("ai.providers"), r);
-    if response.hovered || st.ai.sites.menu {
-        ui.c.fill_rrect(r, 8.0, Color::white(0.08));
-    }
-    ui.c.text(
-        if r.w < 70.0 { "AI" } else { "Ask AI" },
-        Rect::new(r.x + 2.0, r.y, r.w - 19.0, r.h),
-        &TextStyle::new(16.0),
-    );
-    ui.c.icon(
-        Icon::ChevronDown,
-        Rect::new(r.right() - 17.0, r.center().y - 6.0, 12.0, 12.0),
-        palette::TEXT_DIM,
-    );
-    if response.clicked {
-        let open = !st.ai.sites.menu;
-        st.ai.close_popovers();
-        st.ai.sites.menu = open;
-        st.ai.sites.row = 0;
+pub fn hint_rect(area: Rect) -> Rect {
+    let w = 136.0_f32.min((area.w - 16.0).max(80.0));
+    Rect::new((area.right() - w - 10.0).max(area.x + 8.0), area.y + BAR_H + 4.0, w, 24.0)
+}
+pub fn menu_rect(area: Rect, _web: bool) -> Rect {
+    let width = 220.0_f32.min((area.w - 16.0).max(120.0));
+    Rect::new(
+        (area.center().x - width * 0.5).clamp(area.x + 8.0, (area.right() - width - 8.0).max(area.x + 8.0)),
+        area.y + BAR_H + 4.0,
+        width,
+        (14.0 + Site::ALL.len() as f32 * 39.0).min((area.h - BAR_H - 12.0).max(60.0)),
+    )
+}
+pub fn covers(area: Rect, web: bool, menu: bool, _hint: bool) -> Vec<Rect> {
+    if menu {
+        vec![menu_rect(area, web)]
+    } else {
+        Vec::new()
     }
 }
 pub fn draw_web(ui: &mut Ui, st: &mut AppState, area: Rect, full: bool) {
-    if st.ai.sites.web_visible && full == st.ai.full_open {
-        let radius = if full {
-            crate::ai_window::CORNER_RADIUS
-        } else if crate::pill::on(st.settings.theme) {
-            40.0
-        } else {
-            30.0
-        };
-        ui.c.web_surface(area, radius);
+    let selected = st.ai.sites.selected.unwrap_or_else(|| Site::from_key(&st.settings.ai.last_site));
+    st.ai.sites.selected = Some(selected);
+    let win_r = if full {
+        crate::ai_window::CORNER_RADIUS
+    } else if crate::pill::on(st.settings.theme) {
+        30.0
+    } else {
+        22.0
+    };
+
+    ui.c.fill_rrect(area, win_r, Color::black(1.0));
+    let bar_cy = area.y + BAR_H * 0.5;
+    let mut hint: Option<&'static str> = None;
+
+    let button = |x| Rect::new(area.x+x,bar_cy-13.0,26.0,26.0);
+    let r_close = ui.icon_button(wid("ai.close"),button(9.0),Icon::Close,palette::TEXT_DIM,14.0);
+    if r_close.clicked {
+        st.cmd(Command::CloseAi);
     }
-    if !st.ai.sites.web_ready && st.ai.sites.error.is_empty() {
-        ui.c.text(
-            &format!("Opening {}…", st.ai.sites.selected.unwrap().configured(&st.settings).map_or("chat",|s|s.name.as_str())),
-            area.inset(24.0, 70.0),
-            &TextStyle::body().center().color(palette::TEXT_DIM),
-        );
+    if r_close.hovered {
+        hint = Some("Close");
     }
-    let bar = toolbar(area);
-    ui.c.fill_rrect(bar, 14.0, Color::hex(0x202024));
-    // A small grip leaves a native drag target in the frameless window.
-    if full {
-        for y in [bar.y + 14.0, bar.y + 19.0, bar.y + 24.0] {
-            ui.c.fill_circle(
-                lumo_core::geom::Point::new(bar.x + 10.0, y),
-                1.0,
-                palette::TEXT_FAINT,
-            );
-        }
+
+    let r_exp = ui.icon_button(wid("ai.open-full"),button(37.0),if full { Icon::ExitMiniPlayer } else { Icon::MiniPlayer },palette::TEXT_DIM,15.0);
+    if r_exp.clicked {
+        st.cmd(if full { Command::ReturnAiToIsland } else { Command::OpenAiWindow });
     }
-    let selected = st.ai.sites.selected.unwrap();
-    let pick = Rect::new(bar.x + 20.0, bar.y + 3.0, 48.0, 32.0);
+    if r_exp.hovered {
+        hint = Some(if full { "Return to island" } else { "Open window" });
+    }
+
+    // Center: island site-switcher pill
+    let name = selected.name();
+    let name_st = TextStyle::footnote().weight(crate::gfx::Weight::Medium);
+    let name_w = ui.c.measure(name, &name_st, 120.0).0;
+    let pill_w = (name_w + 52.0).clamp(80.0, (area.w - 168.0).max(80.0));
+    let pick = Rect::from_center(lumo_core::geom::Point::new(area.center().x - 10.0, bar_cy), pill_w, 28.0);
     let response = ui.button(wid("ai.providers"), pick);
-    ui.c.icon(
-        selected.icon(),
-        Rect::new(pick.x + 6.0, pick.y + 7.0, 18.0, 18.0),
-        selected.color(),
+    ui.c.fill_rrect(
+        pick,
+        14.0,
+        Color::white(if st.ai.sites.menu || response.pressed { 0.12 } else if response.hovered { 0.09 } else { 0.0 }),
     );
-    ui.c.icon(
-        Icon::ChevronDown,
-        Rect::new(pick.right() - 16.0, pick.y + 11.0, 10.0, 10.0),
-        palette::TEXT_DIM,
-    );
+    ui.c.icon(selected.icon(), Rect::from_center(lumo_core::geom::Point::new(pick.x + 14.0, bar_cy), 14.0, 14.0), selected.color());
+    ui.c.text(name, Rect::new(pick.x + 26.0, pick.y, (pick.w - 44.0).max(10.0), pick.h), &name_st.color(palette::TEXT));
+    ui.c.icon(Icon::ChevronDown, Rect::from_center(lumo_core::geom::Point::new(pick.right() - 11.0, bar_cy), 10.0, 10.0), palette::TEXT_DIM);
     if response.clicked {
         st.ai.sites.menu = !st.ai.sites.menu;
-        st.ai.sites.row = st.settings.web.chat_sites.iter().position(|s| s.id == selected.id()).unwrap_or(0) + 1;
+        st.ai.sites.row = Site::ALL.iter().position(|s| *s == selected).unwrap_or(0);
     }
-    let mut hint = None;
-    for (i, (id, icon, label, on, command)) in [
-        (
-            "ai.keep-open",
-            Icon::Pin,
-            "Keep open",
-            st.settings.ai.keep_open,
-            Command::ToggleAiKeepOpen,
-        ),
-        (
-            "ai.open-full",
-            if full {
-                Icon::ExitMiniPlayer
-            } else {
-                Icon::MiniPlayer
-            },
-            if full {
-                "Return to island"
-            } else {
-                "Open mini window"
-            },
-            false,
-            if full {
-                Command::ReturnAiToIsland
-            } else {
-                Command::OpenAiWindow
-            },
-        ),
-        ("ai.close", Icon::Close, "Close AI", false, Command::CloseAi),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = Rect::new(bar.x + 72.0 + i as f32 * 28.0, bar.y + 3.0, 28.0, 32.0);
-        let response = ui.icon_button(
-            wid(id),
-            r,
-            icon,
-            if on { palette::BLUE } else { palette::TEXT_DIM },
-            16.0,
-        );
-        if response.clicked {
-            st.cmd(command);
-        }
-        if response.hovered {
-            hint = Some(label);
-        }
-    }
+
+    // Right: quiet ghost controls (Mobile/Desktop, Pin, Reload)
+    let mut rx = area.right() - 10.0 - 24.0;
+    let reload_r = Rect::new(rx, bar_cy - 12.0, 24.0, 24.0);
+    rx -= 26.0;
+    let pin_r = Rect::new(rx, bar_cy - 12.0, 24.0, 24.0);
+    rx -= 26.0;
+    let dev_r = Rect::new(rx, bar_cy - 12.0, 24.0, 24.0);
+
+    let r_rel = ui.icon_button(wid("ai.reload"), reload_r, Icon::Refresh, palette::TEXT_DIM, 13.0);
+    if r_rel.clicked { st.cmd(Command::ReloadAi); }
+    if r_rel.hovered { hint = Some("Reload"); }
+
+    let pinned = st.settings.ai.keep_open;
+    let r_pin = ui.icon_button(wid("ai.keep-open"), pin_r, if pinned { Icon::PinFill } else { Icon::Pin }, if pinned { st.accent } else { palette::TEXT_DIM }, 13.0);
+    if r_pin.clicked { st.cmd(Command::ToggleAiKeepOpen); }
+    if r_pin.hovered { hint = Some(if pinned { "Keep open: On" } else { "Keep open: Off" }); }
+
+    let mobile = st.settings.ai.mobile;
+    let r_dev = ui.icon_button(wid("ai.device"), dev_r, if mobile { Icon::Phone } else { Icon::Desktop }, if mobile { st.accent } else { palette::TEXT_DIM }, 13.5);
+    if r_dev.clicked { st.cmd(Command::ToggleAiMobile); }
+    if r_dev.hovered { hint = Some(if mobile { "Mobile layout" } else { "Desktop layout" }); }
+
     st.ai.sites.hint = hint;
-    if !st.ai.sites.menu {
-        if let Some(label) = hint {
-            let r = hint_rect(area);
-            ui.c.fill_rrect(r, 14.0, Color::hex(0x303034));
-            ui.c.text(label, r, &TextStyle::footnote().center());
-        }
+
+    // WebView viewport cleanly BELOW the top bar — zero overlap with website UI.
+    let page = web_rect(area);
+    if st.ai.sites.web_visible && full == st.ai.full_open {
+        ui.c.web_aperture(page, 10.0);
+    }
+    if !st.ai.sites.web_ready && st.ai.sites.error.is_empty() {
+        crate::web_chrome::loading(ui,page,selected.color(),st.power.saver);
     }
     if !st.ai.sites.error.is_empty() {
-        let r = Rect::new(area.x + 24.0, area.y + 86.0, area.w - 48.0, 130.0);
-        ui.c.text(&st.ai.sites.error, r, &TextStyle::body().wrap().top());
+        let r = Rect::new(page.x + 24.0, page.y + 42.0, page.w - 48.0, 120.0);
+        ui.c.text(&st.ai.sites.error, r, &TextStyle::body().wrap().top().center());
         if ui
             .pill(
                 wid("ai.site.retry"),
-                Rect::new(r.x, r.bottom() + 12.0, 100.0, 32.0),
+                Rect::new(page.center().x - 50.0, r.bottom() + 12.0, 100.0, 32.0),
                 "Try again",
                 None,
                 crate::ui::PillStyle::Utility,
@@ -427,13 +407,17 @@ pub fn draw_menu(ui: &mut Ui, st: &mut AppState, area: Rect, web: bool) {
         ui.input.just_pressed = false;
         return;
     }
-    let sites=Site::ALL;
-    let count=sites.len()+1; // local AI and configured chat websites only
-    st.ai.sites.row=st.ai.sites.row.min(count-1);
+    let sites = Site::ALL;
+    let count = sites.len();
+    st.ai.sites.row = st.ai.sites.row.min(count.saturating_sub(1));
     let mut chosen = None;
-    if ui.hovered(menu)&&ui.input.wheel!=0.0 {
-        st.ai.sites.row=if ui.input.wheel<0.0{(st.ai.sites.row+1).min(count-1)}else{st.ai.sites.row.saturating_sub(1)};
-        ui.input.wheel=0.0;
+    if ui.hovered(menu) && ui.input.wheel != 0.0 {
+        st.ai.sites.row = if ui.input.wheel < 0.0 {
+            (st.ai.sites.row + 1).min(count - 1)
+        } else {
+            st.ai.sites.row.saturating_sub(1)
+        };
+        ui.input.wheel = 0.0;
     }
     for key in &ui.input.keys {
         match key {
@@ -446,21 +430,20 @@ pub fn draw_menu(ui: &mut Ui, st: &mut AppState, area: Rect, web: bool) {
     }
     ui.c.fill_rrect(menu, 14.0, Color::hex(0x252529));
     ui.c.stroke_rrect(menu.inset(0.5, 0.5), 14.0, Color::white(0.14), 1.0);
-    let visible=count.min(((menu.h-14.0)/28.0).floor().max(1.0)as usize).min(8);
-    if st.ai.sites.row<st.ai.sites.first_row{st.ai.sites.first_row=st.ai.sites.row;}
-    if st.ai.sites.row>=st.ai.sites.first_row+visible{st.ai.sites.first_row=st.ai.sites.row+1-visible;}
-    st.ai.sites.first_row=st.ai.sites.first_row.min(count-visible);
-    let row_height = ((menu.h - 14.0) / visible as f32).min(39.0);
-    if count>visible {
-        let height=(menu.h-14.0)*visible as f32/count as f32;
-        let y=menu.y+7.0+(menu.h-14.0-height)*st.ai.sites.first_row as f32/(count-visible) as f32;
-        ui.c.fill_rrect(Rect::new(menu.right()-4.0,y,2.0,height),1.0,Color::white(0.4));
+    let visible = count.min(((menu.h - 14.0) / 28.0).floor().max(1.0) as usize).min(8);
+    if st.ai.sites.row < st.ai.sites.first_row {
+        st.ai.sites.first_row = st.ai.sites.row;
     }
-    for index in st.ai.sites.first_row..(st.ai.sites.first_row+visible) {
-        let site = index.checked_sub(1).and_then(|i| sites.get(i)).copied();
+    if st.ai.sites.row >= st.ai.sites.first_row + visible {
+        st.ai.sites.first_row = st.ai.sites.row + 1 - visible;
+    }
+    st.ai.sites.first_row = st.ai.sites.first_row.min(count - visible);
+    let row_height = ((menu.h - 14.0) / visible as f32).min(39.0);
+    for index in st.ai.sites.first_row..(st.ai.sites.first_row + visible) {
+        let site = sites[index];
         let row = Rect::new(
             menu.x + 6.0,
-            menu.y + 7.0 + (index-st.ai.sites.first_row) as f32 * row_height,
+            menu.y + 7.0 + (index - st.ai.sites.first_row) as f32 * row_height,
             menu.w - 12.0,
             row_height - 1.0,
         );
@@ -469,16 +452,16 @@ pub fn draw_menu(ui: &mut Ui, st: &mut AppState, area: Rect, web: bool) {
             ui.c.fill_rrect(row, 9.0, Color::white(0.08));
         }
         ui.c.icon(
-            site.map_or(Icon::Sparkles, Site::icon),
+            site.icon(),
             Rect::new(row.x + 10.0, row.center().y - 10.0, 20.0, 20.0),
-            site.map_or(palette::BLUE, Site::color),
+            site.color(),
         );
         ui.c.text(
-            site.and_then(|s|s.configured(&st.settings)).map_or("Ask AI",|s|s.name.as_str()),
+            site.name(),
             Rect::new(row.x + 42.0, row.y, row.w - 74.0, row.h),
             &TextStyle::body(),
         );
-        if index<=sites.len() && site == st.ai.sites.selected {
+        if Some(site) == st.ai.sites.selected {
             ui.c.icon(
                 Icon::Check,
                 Rect::new(row.right() - 25.0, row.y + 12.0, 14.0, 14.0),
@@ -491,6 +474,6 @@ pub fn draw_menu(ui: &mut Ui, st: &mut AppState, area: Rect, web: bool) {
     }
     if let Some(index) = chosen {
         st.ai.sites.menu = false;
-        st.cmd(Command::SelectAiSite(index.checked_sub(1).and_then(|i|sites.get(i)).copied()));
+        st.cmd(Command::SelectAiSite(Some(sites[index])));
     }
 }

@@ -175,14 +175,7 @@ pub fn parse_lyrics(json: &str) -> Option<String> {
 /// Apple's lyrics as an LRCLIB-style record, so the cache and the page treat
 /// both sources alike. Synced lyrics become LRC text.
 pub fn to_record(song: &AmSong, lyrics: &Lyrics) -> LrclibRecord {
-    let text = |timed: bool| {
-        lyrics
-            .lines
-            .iter()
-            .map(|l| if timed { format!("[{}]{}", lrc_stamp(l.time_s), l.text) } else { l.text.clone() })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let plain = lyrics.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
     LrclibRecord {
         id: song.id.parse().unwrap_or(0),
         track_name: song.name.clone(),
@@ -190,15 +183,9 @@ pub fn to_record(song: &AmSong, lyrics: &Lyrics) -> LrclibRecord {
         album_name: Some(song.album.clone()).filter(|a| !a.is_empty()),
         duration: Some(song.duration_s).filter(|d| *d > 0.0),
         instrumental: false,
-        plain_lyrics: Some(text(false)),
-        synced_lyrics: lyrics.synced.then(|| text(true)),
+        plain_lyrics: Some(plain),
+        synced_lyrics: lyrics.synced.then(|| lyrics.to_enhanced_lrc()),
     }
-}
-
-/// `mm:ss.mmm` for an LRC timestamp.
-fn lrc_stamp(t: f64) -> String {
-    let ms = (t.max(0.0) * 1000.0).round() as u64;
-    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
 /// base64url (no padding) → JSON.
@@ -349,7 +336,7 @@ mod tests {
             has_lyrics: true,
             has_synced: true,
         };
-        let line = |t: f64, s: &str| LyricLine { time_s: t, text: s.into() };
+        let line = |t: f64, s: &str| LyricLine::simple(t, s.into());
         let lyrics = Lyrics { lines: vec![line(10.5, "Paper boats drift"), line(16.0, ""), line(62.25, "Harbor lights"), line(3725.0, "Late row")], synced: true };
         let r = to_record(&song, &lyrics);
         assert_eq!(r.id, 12);

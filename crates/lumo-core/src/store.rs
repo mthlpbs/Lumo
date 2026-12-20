@@ -37,6 +37,8 @@ pub struct Store {
     pub search_pins: Vec<String>,
     #[serde(alias="bookmarks")]
     pub pinned_sites: Vec<crate::pinned_sites::PinnedSite>,
+    #[serde(default)]
+    pub web_apps: Vec<crate::web_apps::WebApp>,
     pub tasks: TaskList,
     /// Drinks logged by the retired Water page. Kept
     /// exactly as it was, so an update never throws a person's history away.
@@ -59,6 +61,7 @@ impl Default for Store {
             search_usage: BTreeMap::new(),
             search_pins: crate::search::default_pins(),
             pinned_sites: vec![],
+            web_apps: vec![],
             tasks: TaskList::default(),
             water: serde_json::Value::Null,
             shelf: Shelf::default(),

@@ -441,7 +441,13 @@ impl Scene {
                     if response.is_some_and(|response| response.clicked) { acts.push(MediaCmd::Seek((line.time_s-lead).max(0.0))); self.manual = false; }
                     let distance = (r.center().y-layout.lyrics.y).min(layout.lyrics.bottom()-r.center().y);
                     let blur = if active == Some(i) { 0.0 } else { ((feather-distance)/feather).clamp(0.0,1.0)*3.5 };
-                    ui.c.soft_text(&line.text,r,&style.color(Color::white(if response.is_some_and(|r| r.hovered) { alpha.max(0.8) } else { alpha })),blur);
+                    let color_alpha = if response.is_some_and(|r| r.hovered) { alpha.max(0.8) } else { alpha };
+                    if active == Some(i) && animate && playing && st.settings.lyrics_word_by_word && !line.words.is_empty() {
+                        ui.c.karaoke_text(&line.text, r, &style, Color::white(0.34), Color::white(color_alpha), &line.words, lyric_pos);
+                        if line.is_sweeping(lyric_pos) { moving = true; }
+                    } else {
+                        ui.c.soft_text(&line.text, r, &style.color(Color::white(color_alpha)), blur);
+                    }
                 }
                 ui.c.set_text_snap(snap);
                 ui.c.pop_shape_mask();
@@ -457,7 +463,7 @@ impl Scene {
                     _ => "Lyrics is not found",
                 };
                 ui.c.text(message, layout.lyrics, &TextStyle::new(24.0).weight(Weight::Semibold).wrap().color(Color::white(0.6)));
-                if let LyricsStatus::Error(error)=&st.lyrics.status {if ui.hovered(layout.lyrics){crate::pages::ai::tooltip(ui,error,layout.lyrics);}}
+                if let LyricsStatus::Error(error)=&st.lyrics.status {if ui.hovered(layout.lyrics){crate::ui::tooltip(ui,error,layout.lyrics);}}
             }
             if tl.has_duration() {
                 let scrub = ui.progress_bar(wid("lyrics.seek"), layout.progress, tl.progress_at(now), Color::white(0.85), m.can_seek);

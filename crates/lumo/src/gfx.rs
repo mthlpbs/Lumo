@@ -716,7 +716,6 @@ pub fn scale_about(p: Point, s: f32) -> Matrix3x2 {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct LayoutKey {
     family: Option<&'static str>,
-    spans: Vec<lumo_core::markdown::Span>,
     text: String,
     size: u32,
     weight: Weight,
@@ -1346,14 +1345,9 @@ impl Gfx {
     /// A text layout, reused across frames: at 144 fps re-shaping every
     /// string every frame would be most of the frame's CPU time.
     fn layout(&mut self, s: &str, st: &TextStyle, w: f32, h: f32) -> Result<IDWriteTextLayout> {
-        self.styled_layout(s,st,w,h,&[])
-    }
-
-    fn styled_layout(&mut self,s:&str,st:&TextStyle,w:f32,h:f32,spans:&[lumo_core::markdown::Span])->Result<IDWriteTextLayout>{
         let (w, h) = (w.max(1.0), h.max(1.0));
         let key = LayoutKey {
-            family:st.family,
-            spans:spans.to_vec(),
+            family: st.family,
             text: s.to_string(),
             size: st.size.to_bits(),
             weight: st.weight,
@@ -1370,7 +1364,7 @@ impl Gfx {
             *used = frame;
             return Ok(l.clone());
         }
-        let fmt = self.format(st.size, st.weight, st.wrap,st.family)?;
+        let fmt = self.format(st.size, st.weight, st.wrap, st.family)?;
         let text = wide(s);
         let layout = unsafe {
             let layout = self.dwrite.CreateTextLayout(&text, &fmt, w, h)?;
@@ -1390,17 +1384,6 @@ impl Gfx {
             }
             layout
         };
-        for span in spans {
-            use lumo_core::markdown::{BOLD,ITALIC,CODE,STRIKE,LINK};
-            let range=DWRITE_TEXT_RANGE{startPosition:span.start,length:span.len};
-            unsafe {
-                if span.flags&BOLD!=0 {layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD,range)?;}
-                if span.flags&ITALIC!=0 {layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC,range)?;}
-                if span.flags&STRIKE!=0 {layout.SetStrikethrough(true,range)?;}
-                if span.flags&LINK!=0 {layout.SetUnderline(true,range)?;}
-                if span.flags&CODE!=0 {let mut fonts=None;self.dwrite.GetSystemFontCollection(&mut fonts,false)?;if let Some(fonts)=fonts{layout.SetFontCollection(&fonts,range)?;}layout.SetFontFamilyName(w!("Consolas"),range)?;layout.SetFontSize(st.size*0.93,range)?;}
-            }
-        }
         self.layouts.insert(key, (layout.clone(), frame));
         Ok(layout)
     }
@@ -1851,6 +1834,179 @@ impl<'a> Canvas<'a> {
         self.set_text_snap(snap);
     }
 
+    /// Draw text in `r` with a smooth horizontal word-by-word karaoke sweep
+    /// using cached DirectWrite layout metrics and a per-line feathered
+    /// gradient brush. Works identically on GPU and Software Direct2D targets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn karaoke_text(
+        &mut self,
+        s: &str,
+        r: Rect,
+        st: &TextStyle,
+        dim: Color,
+        lit: Color,
+        words: &[lumo_core::lrc::LyricWord],
+        t: f64,
+    ) {
+        if s.is_empty() || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        if words.is_empty() {
+            self.text(s, r, &st.color(lit));
+            return;
+        }
+        let Ok(layout) = self.g.layout(s, st, r.w, r.h) else {
+            self.text(s, r, &st.color(lit));
+            return;
+        };
+        let opts = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+            | if self.snap_text { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_NO_SNAP };
+
+        // Map UTF-8 byte offsets -> UTF-16 code-unit positions once.
+        let byte_to_u16 = |b: usize| -> u32 {
+            let clamped = b.min(s.len());
+            let mut safe = clamped;
+            while safe > 0 && !s.is_char_boundary(safe) {
+                safe -= 1;
+            }
+            s[..safe].encode_utf16().count() as u32
+        };
+
+        // Per-visual-line sweep state: (min_top, max_bottom, sweep_x_opt, any_lit, all_lit)
+        let mut bands: Vec<(f32, f32, f32, bool, bool)> = Vec::new();
+        let row_bucket = (st.size * 0.55).max(6.0);
+
+        // First collect all visual line metrics covering the entire string so un-timed chars render cleanly.
+        let mut layout_metrics = DWRITE_TEXT_METRICS::default();
+        let total_u16 = s.encode_utf16().count() as u32;
+        let line_count = unsafe {
+            let _ = layout.GetMetrics(&mut layout_metrics);
+            layout_metrics.lineCount.max(1) as usize
+        };
+        // Query each word's exact glyph box(es) and merge into visual line bands.
+        let mut word_bands: std::collections::BTreeMap<i32, (f32, f32, f32, bool, bool)> =
+            std::collections::BTreeMap::new();
+        for w in words {
+            let u_start = byte_to_u16(w.byte_start);
+            let u_end = byte_to_u16(w.byte_end).min(total_u16);
+            let u_len = u_end.saturating_sub(u_start);
+            if u_len == 0 {
+                continue;
+            }
+            let prog = if t >= w.end_s {
+                1.0f32
+            } else if t <= w.start_s {
+                0.0f32
+            } else {
+                ((t - w.start_s) / (w.end_s - w.start_s).max(0.03)).clamp(0.0, 1.0) as f32
+            };
+            unsafe {
+                let mut count = 0u32;
+                let _ = layout.HitTestTextRange(u_start, u_len, 0.0, 0.0, None, &mut count);
+                if count == 0 || count > 64 {
+                    continue;
+                }
+                let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+                if layout
+                    .HitTestTextRange(u_start, u_len, 0.0, 0.0, Some(&mut hits), &mut count)
+                    .is_err()
+                {
+                    continue;
+                }
+                for m in hits.iter().take(count as usize) {
+                    let key = (m.top / row_bucket).round() as i32;
+                    let entry = word_bands
+                        .entry(key)
+                        .or_insert((m.top, m.top + m.height, m.left, false, true));
+                    entry.0 = entry.0.min(m.top);
+                    entry.1 = entry.1.max(m.top + m.height);
+                    if prog >= 1.0 {
+                        entry.2 = entry.2.max(m.left + m.width);
+                        entry.3 = true;
+                    } else if prog > 0.0 {
+                        entry.2 = entry.2.max(m.left + m.width * prog);
+                        entry.3 = true;
+                        entry.4 = false;
+                    } else {
+                        entry.4 = false;
+                    }
+                }
+            }
+        }
+
+        if word_bands.is_empty() || (line_count == 1 && word_bands.len() > 1) {
+            // Single fallback if DirectWrite hit-testing returned nothing.
+            let last_end = words.last().map_or(0.0, |w| w.end_s);
+            let col = if t >= last_end { lit } else { dim };
+            self.text(s, r, &st.color(col));
+            return;
+        }
+
+        for v in word_bands.into_values() {
+            bands.push(v);
+        }
+
+        let lit_c = self.g.look.paint_text(lit).mul_alpha(self.alpha);
+        let dim_c = self.g.look.paint_text(dim).mul_alpha(self.alpha);
+        let feather = (st.size * 0.42).clamp(4.0, 14.0);
+
+        for (i, (top, bottom, sweep_x, any_lit, all_lit)) in bands.iter().enumerate() {
+            let clip_top = if i == 0 {
+                r.y
+            } else {
+                r.y + (bands[i - 1].1 + *top) * 0.5
+            };
+            let clip_bot = if i + 1 == bands.len() {
+                r.bottom()
+            } else {
+                r.y + (*bottom + bands[i + 1].0) * 0.5
+            };
+            let strip = D2D_RECT_F {
+                left: r.x - 2.0,
+                top: clip_top - 2.0,
+                right: r.right() + 2.0,
+                bottom: clip_bot + 2.0,
+            };
+            unsafe {
+                self.g.rt.PushAxisAlignedClip(&strip, D2D1_ANTIALIAS_MODE_ALIASED);
+                if *all_lit {
+                    self.g.brush.SetColor(&d2d_color(lit_c));
+                    self.g.rt.DrawTextLayout(pt(r.x, r.y), &layout, &self.g.brush, opts);
+                } else if !*any_lit {
+                    self.g.brush.SetColor(&d2d_color(dim_c));
+                    self.g.rt.DrawTextLayout(pt(r.x, r.y), &layout, &self.g.brush, opts);
+                } else {
+                    let gx0 = r.x + (*sweep_x - feather * 0.5);
+                    let gx1 = gx0 + feather;
+                    let stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: d2d_color(lit_c) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: d2d_color(dim_c) },
+                    ];
+                    let drawn = self
+                        .g
+                        .rt
+                        .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                        .and_then(|coll| {
+                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: pt(gx0, r.y + *top),
+                                endPoint: pt(gx1, r.y + *top),
+                            };
+                            self.g.rt.CreateLinearGradientBrush(&props, None, &coll)
+                        })
+                        .and_then(|brush| {
+                            self.g.rt.DrawTextLayout(pt(r.x, r.y), &layout, &brush, opts);
+                            Ok(())
+                        });
+                    if drawn.is_err() {
+                        self.g.brush.SetColor(&d2d_color(lit_c));
+                        self.g.rt.DrawTextLayout(pt(r.x, r.y), &layout, &self.g.brush, opts);
+                    }
+                }
+                self.g.rt.PopAxisAlignedClip();
+            }
+        }
+    }
+
     /// Draw text in `r`. Single-line text is ellipsized; see [`TextStyle`].
     pub fn text(&mut self, s: &str, r: Rect, st: &TextStyle) {
         if s.is_empty() || r.w <= 0.0 || r.h <= 0.0 {
@@ -1880,19 +2036,6 @@ impl<'a> Canvas<'a> {
             },
             Err(_) => (0.0, st.size * 1.3),
         }
-    }
-
-    /// Native styled Markdown uses the same bounded text-layout cache as normal text.
-    pub fn measure_rich(&mut self,text:&lumo_core::markdown::Inline,style:&TextStyle,width:f32)->(f32,f32){
-        match self.g.styled_layout(&text.text,style,width,10000.0,&text.spans){Ok(l)=>unsafe{let mut m=DWRITE_TEXT_METRICS::default();if l.GetMetrics(&mut m).is_ok(){(m.widthIncludingTrailingWhitespace,m.height)}else{(0.0,style.size*1.4)}},Err(_)=>(0.0,style.size*1.4)}
-    }
-    pub fn rich_text(&mut self,text:&lumo_core::markdown::Inline,r:Rect,style:&TextStyle){
-        if r.w<=0.0 || r.h<=0.0{return;}
-        if let Ok(layout)=self.g.styled_layout(&text.text,style,r.w,10000.0,&text.spans){self.set_text_brush(style.color);unsafe{self.g.rt.DrawTextLayout(pt(r.x,r.y),&layout,&self.g.brush,D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | if self.snap_text{D2D1_DRAW_TEXT_OPTIONS_NONE}else{D2D1_DRAW_TEXT_OPTIONS_NO_SNAP});}}
-    }
-    pub fn rich_range(&mut self,text:&lumo_core::markdown::Inline,style:&TextStyle,width:f32,start:u32,len:u32)->Vec<Rect>{
-        let Ok(l)=self.g.styled_layout(&text.text,style,width,10000.0,&text.spans) else{return vec![]};
-        unsafe {let mut count=0;let _=l.HitTestTextRange(start,len,0.0,0.0,None,&mut count);if count==0 || count>256{return vec![];}let mut metrics=vec![DWRITE_HIT_TEST_METRICS::default();count as usize];if l.HitTestTextRange(start,len,0.0,0.0,Some(&mut metrics),&mut count).is_err(){return vec![];}metrics.into_iter().take(count as usize).map(|m|Rect::new(m.left,m.top,m.width,m.height)).collect()}
     }
 
     /// Caret geometry from the same DirectWrite layout used to draw a field.

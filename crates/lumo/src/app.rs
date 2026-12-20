@@ -92,8 +92,14 @@ thread_local! {
 pub enum Deferred {
     BrowserMenu(POINT),
     SearchMenu(lumo_core::search::Entry, POINT),
+    QuickballMenu { web_app_id: Option<String>, point: POINT },
+    NotificationPermission { web_app_id: Option<String>, origin: String },
     DragOut(Vec<String>),
     Menu(POINT),
+}
+
+pub(crate) fn run_deferred_pub(d: Deferred) {
+    run_deferred(d);
 }
 
 pub fn main_entry() -> i32 {
@@ -303,6 +309,64 @@ fn run_deferred(d: Deferred) {
                 Some(crate::search_menu::BrowserAction::Close)=>app.st.cmd(if app.st.search.detached{Command::CloseMiniBrowser}else{Command::Collapse}),None=>{}
             }app.request_frame();});
         },
+        Deferred::QuickballMenu { web_app_id, point } => {
+            let Some((owner, name)) = with_app(|app| match &web_app_id {
+                Some(id) => {
+                    let owner = app.web_apps.get(id).and_then(|rt| rt.quickball.as_ref()).map_or(app.hwnd, |q| q.hwnd);
+                    let name = app.st.store.web_apps.iter().find(|w| &w.id == id).map_or_else(|| "Web App".into(), |w| w.name.clone());
+                    (owner, name)
+                }
+                None => (app.browser_quickball.as_ref().map_or(app.hwnd, |q| q.hwnd), "Browser".into()),
+            }) else {
+                return;
+            };
+            let choice = match &web_app_id {
+                Some(_) => crate::search_menu::show_web_app_quickball(owner, point, &name),
+                None => crate::search_menu::show_browser_quickball(owner, point),
+            };
+            with_app(|app| {
+                match (web_app_id, choice) {
+                    (Some(id), Some(1)) => app.restore_web_app(&id),
+                    (Some(id), Some(2)) => app.close_web_app(&id),
+                    (Some(id), Some(3)) => app.uninstall_web_app(&id),
+                    (None, Some(1)) => app.restore_browser(),
+                    (None, Some(2)) => app.close_search_web(),
+                    _ => {}
+                }
+                app.request_frame();
+            });
+        }
+        Deferred::NotificationPermission { web_app_id, origin } => {
+            let Some((owner, aot)) = with_app(|app| match &web_app_id {
+                Some(id) => app.web_apps.get(id).map(|rt| (rt.window.hwnd, rt.window.always_on_top)).unwrap_or((app.hwnd, false)),
+                None => app.browser_window.as_ref().map(|w| (w.hwnd, w.always_on_top)).unwrap_or((app.hwnd, false)),
+            }) else {
+                return;
+            };
+            let text = format!("{origin} wants to show notifications.\n\nYes — Allow notifications\nNo — Block notifications\nCancel — Ask later");
+            let flags = MB_YESNOCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | if aot { MB_TOPMOST } else { MESSAGEBOX_STYLE(0) };
+            let result = unsafe { MessageBoxW(owner, &windows::core::HSTRING::from(text), w!("Windows notifications"), flags) };
+            let choice = match result {
+                IDYES => Some(true),
+                IDNO => Some(false),
+                _ => None,
+            };
+            with_app(|app| {
+                match web_app_id {
+                    Some(id) => {
+                        if let Some(b) = app.web_apps.get(&id).and_then(|r| r.browser.as_ref()) {
+                            b.decide(&origin, choice);
+                        }
+                    }
+                    None => {
+                        if let Some(b) = app.search_web.as_ref() {
+                            b.decide(&origin, choice);
+                        }
+                    }
+                }
+                app.request_frame();
+            });
+        }
         Deferred::SearchMenu(entry,point)=>{
             let Some((hwnd,frequent,pinned))=with_app(|app|(app.hwnd,app.st.store.search_usage.contains_key(&entry.id),app.st.store.search_pins.contains(&entry.id)))else{return;};
             let action=crate::search_menu::show(hwnd,&entry,point,frequent,pinned);
@@ -312,10 +376,11 @@ fn run_deferred(d: Deferred) {
                     crate::search_menu::Action::Execute=>app.execute_search(entry.target.clone()),
                     crate::search_menu::Action::Invoked(opened)=>{if opened{app.record_search(&entry);}app.close_search();},
                     crate::search_menu::Action::Copy(text)=>services::clipboard::set_text(hwnd,&text),
-                    crate::search_menu::Action::CopyIcon(file)=>{if !app.st.search.action_pending{if let lumo_core::search::Target::App(application)=&entry.target{app.st.search.action_pending=true;services::imaging::copy_application_icon(application.clone(),entry.title.clone(),file,app.sink.clone());}}},
+                    crate::search_menu::Action::Reveal(path)=>{shell::reveal(&path);app.close_search();},
+                    crate::search_menu::Action::OpenWebAppInBrowser(url)=>{app.close_search();app.open_browser_at(&url);},
+                    crate::search_menu::Action::UninstallWebApp(id)=>app.uninstall_web_app(&id),
                     crate::search_menu::Action::Error(message)=>app.st.search.notice=message,
                     crate::search_menu::Action::Pin(pin)=>{if lumo_core::search::set_pinned(&mut app.st.store.search_pins,&entry,pin){app.st.save();crate::search::refresh(&mut app.st);}else if pin&&app.st.store.search_pins.len()>=lumo_core::search::MAX_PINS{app.st.search.notice="Up to 32 apps can be pinned.".into();}},
-                    crate::search_menu::Action::Forget=>{app.st.store.search_usage.remove(&entry.id);app.st.save();crate::search::refresh(&mut app.st);},
                     crate::search_menu::Action::Service(start)=>{if let lumo_core::search::Target::Service(service)=&entry.target{app.search_service(&service.name,start);}},
                     crate::search_menu::Action::None=>{},
                 }
@@ -339,6 +404,18 @@ fn run_deferred(d: Deferred) {
     }
 }
 
+struct WebAppRuntime {
+    window: crate::browser_window::BrowserWindow,
+    browser: Option<crate::search_web::Browser>,
+    quickball: Option<crate::quickball::QuickballWindow>,
+    minimized: bool,
+    resting: bool,
+    nav: crate::search_web::Navigation,
+    ready: bool,
+    visible: bool,
+    error: String,
+}
+
 pub struct App {
     hwnd: HWND,
     helper: HWND,
@@ -353,7 +430,10 @@ pub struct App {
     search_gesture: lumo_core::search::Gesture,
     search_web: Option<crate::search_web::Browser>,
     browser_window: Option<crate::browser_window::BrowserWindow>,
+    browser_quickball: Option<crate::quickball::QuickballWindow>,
+    browser_minimized: bool,
     browser_resting: bool,
+    web_apps: std::collections::HashMap<String, WebAppRuntime>,
     lyrics_window: Option<crate::lyrics_window::LyricsWindow>,
     pub st: AppState,
     island: Island,
@@ -361,10 +441,6 @@ pub struct App {
     input: Input,
     hits: Vec<Hit>,
     hovering: bool,
-    /// A compact action must not count its shrinking outline as a mouse exit.
-    ai_resize_hold: Option<HWND>,
-    /// Extra surface room is allocated only while the compact model list is open.
-    ai_picker_room: bool,
     /// Only an explicitly opened reply overrides full-screen hiding.
     ai_reply_peek: bool,
     expanded: bool,
@@ -489,6 +565,7 @@ pub struct App {
     left_at: f64,
     /// Phone drop's web server while the Shelf's phone panel is open.
     phone: Option<services::phonedrop::PhoneDrop>,
+    eyes: crate::eyes::Protector,
     focus_light: Option<crate::focus_light::Spotlight>,
     focus_light_preview: bool,
     /// The Shelf paths last handed to it (to notice changes).
@@ -595,7 +672,10 @@ impl App {
             search_gesture: Default::default(),
             search_web: None,
             browser_window: None,
+            browser_quickball: None,
+            browser_minimized: false,
             browser_resting: false,
+            web_apps: std::collections::HashMap::new(),
             lyrics_window: None,
             st,
             island,
@@ -603,8 +683,6 @@ impl App {
             input: Input::default(),
             hits: Vec::new(),
             hovering: false,
-            ai_resize_hold: None,
-            ai_picker_room: false,
             ai_reply_peek: false,
             expanded: false,
             reopen: crate::reopen::Context::default(),
@@ -675,6 +753,7 @@ impl App {
             collapse_due: false,
             left_at: f64::NEG_INFINITY,
             phone: None,
+            eyes: Default::default(),
             focus_light: None,
             focus_light_preview: false,
             phone_offer: Vec::new(),
@@ -780,7 +859,7 @@ impl App {
         self.st.ai.max_island_height=(((middle-self.monitor.top()) as f32/self.gfx.scale())-32.0-if pill::on(self.st.settings.theme){pill::TOP_GAP}else{0.0}).max(240.0);
         self.st.ai.island_height=self.st.ai.island_height.min(self.st.ai.max_island_height);
         let tallest = PageKind::ALL.iter().map(|p| if *p==PageKind::Ai{if self.st.page==PageKind::Ai{self.st.ai.canvas_height.max(self.st.ai.island_height)}else{0.0}}else{pages::content_height(*p, &self.st)}).fold(0.0f32, f32::max);
-        let tallest = if self.ai_picker_room { tallest.max(240.0 + 8.0 + 400.0) } else { tallest };
+        let tallest = self.st.ai.canvas_height;
         let search = self.st.search.view.is_some();
         self.layout_surface_for(if search || self.st.page==PageKind::Ai { self.st.settings.expanded_width.max(crate::search::WIDTH) } else { self.st.settings.expanded_width },
             (pages::HEADER_H + tallest + pages::PAD).max(if search {crate::search::HEIGHT} else {0.0}));
@@ -934,10 +1013,6 @@ impl App {
                 }
                 self.input.ctrl=services::ai_shortcut::control_down();
                 let p = self.mouse_dip(lp);
-                if self.ai_resize_hold.is_some() && (!self.island.settled() || !self.hovering_inside(p)) {
-                    self.input.mouse=Some(p);self.request_frame();return Some(LRESULT(0));
-                }
-                self.ai_resize_hold=None;
                 if self.over_stale_mask(p) {
                     // The pointer is over a part of the hit mask the outline
                     // already left: it isn't on the island.
@@ -1008,10 +1083,6 @@ impl App {
                 self.input.just_pressed = true;
                 self.input.press_pos = Some(p);
                 self.input.pressed_id = self.hit_at(p).map(|h| h.id);
-                if self.input.pressed_id == Some(wid("ai.resize-grip")) {
-                    self.st.ai.resize_from = self.st.ai.island_height;
-                    self.st.ai.resize_dragged = false;
-                }
                 unsafe { SetCapture(self.hwnd) };
                 if !self.expanded {
                     let ai_shortcut = self.input.pressed_id == Some(wid("ai.shortcut")) && self.input.ctrl && services::ai_shortcut::control_down();
@@ -1031,10 +1102,6 @@ impl App {
                             directed = n.action.is_some();
                             match n.action {
                                 Some(NoticeAction::OpenPage(p)) => self.set_page(p),
-                                Some(NoticeAction::OpenAiReply(chat)) => {
-                                    self.input.pressed_id=None;
-                                    self.open_ai_reply(chat);
-                                }
                                 Some(NoticeAction::OpenAiSite(site))=>{
                                     let url=self.st.ai.sites.ready.as_ref().filter(|r|r.site==site).map(|r|r.url.clone());
                                     if self.st.ai.sites.selected!=Some(site){self.select_ai_site(Some(site));}
@@ -1063,35 +1130,6 @@ impl App {
             WM_LBUTTONUP => {
                 let p = self.mouse_dip(lp);
                 self.input.mouse = Some(p);
-                let resizing = self.input.pressed_id == Some(wid("ai.resize-grip"));
-                if resizing {
-                    // Commit the final position even if mouse-up arrived
-                    // before another paint. Direct manipulation follows the
-                    // pointer without a spring lag or an accidental click.
-                    if let Some(start) = self.input.press_pos {
-                        let dy = p.y - start.y;
-                        if dy.abs() > 3.0 || self.st.ai.resize_dragged {
-                            self.st.ai.resize_dragged = true;
-                            self.resize_ai_chat(self.st.ai.resize_from + dy, true);
-                        }
-                    }
-                    self.hovering = self.hovering_inside(p);
-                    self.collapse_due = false;
-                    if self.st.ai.resize_dragged {
-                        // Present the new shape and hit mask before releasing
-                        // capture. Otherwise Windows can queue MouseLeave for
-                        // the old outline and dismiss the finished resize.
-                        self.input.just_pressed = false;
-                        self.frame(deferred, None);
-                    }
-                    unsafe {
-                        let _ = KillTimer(self.hwnd, TIMER_COLLAPSE);
-                        if self.hovering {
-                            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
-                            let _ = TrackMouseEvent(&mut tme);
-                        }
-                    }
-                }
                 let hit = self.hit_at(p).map(|h| h.id);
                 if let (Some(pid), Some(h)) = (self.input.pressed_id, hit) {
                     // The second press of a double-click doesn't click again
@@ -1110,7 +1148,7 @@ impl App {
                 }
                 if !self.hovering {
                     // Released outside after a press inside (a slider drag).
-                    if resizing { self.maybe_schedule_collapse(); } else { self.pointer_left(); }
+                    self.pointer_left();
                 }
                 self.request_frame();
                 Some(LRESULT(0))
@@ -1216,7 +1254,6 @@ impl App {
                 if self.expanded&&self.st.page==PageKind::Ai&&self.st.ai.sites.selected.is_some()&&self.st.ai.sites.menu&&wp.0==VK_ESCAPE.0 as usize{
                     self.st.ai.sites.menu=false;self.input.focused=None;if let Some(web)=self.ai_web.as_ref(){web.focus();}self.request_frame();return Some(LRESULT(0));
                 }
-                if self.expanded&&self.st.page==PageKind::Ai&&!self.st.search.active{if let Some(field)=crate::ai::workspace_key(&mut self.st,wp.0 as u32,unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0,unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0){self.input.focused=Some(field);self.input.caret=0;self.focus_text();self.request_frame();return Some(LRESULT(0));}}
                 if self.st.search.active {
                     let key=VIRTUAL_KEY(wp.0 as u16);
                     if key==VK_ESCAPE {if self.st.search.embedded()&&self.input.focused==Some(wid("search.query")){self.input.keys.push(KeyInput::Escape);self.request_frame();}else{self.close_search();}return Some(LRESULT(0));}
@@ -1234,33 +1271,32 @@ impl App {
                     }
                     if matches!(key,VK_UP|VK_DOWN|VK_PRIOR|VK_NEXT|VK_TAB) {self.request_frame();return Some(LRESULT(0));}
                 }
-                if wp.0==VK_ESCAPE.0 as usize && self.st.page==PageKind::Ai && (self.st.ai.model_menu || self.st.ai.reasoning_menu || self.st.ai.attach_menu || self.st.ai.sites.menu) {
-                    self.st.ai.dismiss_popup();self.input.focused=Some(wid(if self.st.ai.model_menu{"ai.model-search"}else{"ai.prompt"}));self.input.caret=0;self.request_frame();return Some(LRESULT(0));
+                if wp.0==VK_ESCAPE.0 as usize && self.st.page==PageKind::Ai && self.st.ai.sites.menu {
+                    self.st.ai.close_popovers();self.request_frame();return Some(LRESULT(0));
                 }
                 if wp.0==VK_ESCAPE.0 as usize&&self.expanded&&self.st.page==PageKind::Ai&&!self.st.search.active{self.collapse();return Some(LRESULT(0));}
                 if self.text_focus {
                     self.reopen.interacted(self.st.page, clock::mono());
                     let k = match VIRTUAL_KEY(wp.0 as u16) {
                         VK_A if unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0 => Some(KeyInput::SelectAll),
-                        VK_C if (self.st.search.active||self.st.page==PageKind::Ai) && unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0=>Some(KeyInput::Copy),
-                        VK_X if (self.st.search.active||self.st.page==PageKind::Ai) && unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0=>Some(KeyInput::Cut),
+                        VK_C if self.st.search.active && unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0=>Some(KeyInput::Copy),
+                        VK_X if self.st.search.active && unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0=>Some(KeyInput::Cut),
                         VK_BACK => Some(KeyInput::Backspace),
                         VK_DELETE => Some(KeyInput::Delete),
-                        VK_RETURN => Some(if !self.st.search.active && self.st.page==PageKind::Ai && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::Char('\n')}else{KeyInput::Enter}),
+                        VK_RETURN => Some(KeyInput::Enter),
                         VK_ESCAPE => Some(KeyInput::Escape),
-                        VK_LEFT => Some(if (self.st.search.active||self.st.page==PageKind::Ai) && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectLeft}else{KeyInput::Left}),
-                        VK_RIGHT => Some(if (self.st.search.active||self.st.page==PageKind::Ai) && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectRight}else{KeyInput::Right}),
+                        VK_LEFT => Some(if self.st.search.active && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectLeft}else{KeyInput::Left}),
+                        VK_RIGHT => Some(if self.st.search.active && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectRight}else{KeyInput::Right}),
                         VK_UP => Some(KeyInput::Up),
                         VK_DOWN => Some(KeyInput::Down),
-                        VK_HOME => Some(if (self.st.search.active||self.st.page==PageKind::Ai) && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectHome}else{KeyInput::Home}),
-                        VK_END => Some(if (self.st.search.active||self.st.page==PageKind::Ai) && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectEnd}else{KeyInput::End}),
+                        VK_HOME => Some(if self.st.search.active && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectHome}else{KeyInput::Home}),
+                        VK_END => Some(if self.st.search.active && unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0{KeyInput::SelectEnd}else{KeyInput::End}),
                         VK_V if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
-                            let prompt=!self.st.search.active && self.st.page==PageKind::Ai && self.input.focused==Some(wid("ai.prompt"));
-                            if !crate::ai::paste_attachment(&mut self.st,prompt,services::ai::clipboard_has_attachment) {if let Some(text) = services::clipboard::read_text(self.hwnd) {
-                                for c in text.chars().take(16000).filter(|c| !c.is_control() || (self.st.page==PageKind::Ai && *c=='\n')) {
+                            if let Some(text) = services::clipboard::read_text(self.hwnd) {
+                                for c in text.chars().take(16000).filter(|c| !c.is_control()) {
                                     self.input.keys.push(KeyInput::Char(c));
                                 }
-                            }}
+                            }
                             None
                         }
                         _ => None,
@@ -1276,8 +1312,7 @@ impl App {
             WM_PASTE => {
                 if self.text_focus {
                     self.reopen.interacted(self.st.page, clock::mono());
-                    let prompt=!self.st.search.active && self.st.page==PageKind::Ai && self.input.focused==Some(wid("ai.prompt"));
-                    if !crate::ai::paste_attachment(&mut self.st,prompt,services::ai::clipboard_has_attachment){crate::ai_window::paste_text(&mut self.input,self.hwnd);}
+                    crate::ui::paste_text(&mut self.input, self.hwnd);
                     self.request_frame();
                 }
                 Some(LRESULT(0))
@@ -1612,7 +1647,7 @@ impl App {
                 // Search/address chrome has no vertical wheel shortcut. In
                 // particular, don't fall through to the older header-close
                 // gesture after removing the Browser/Search bar switch.
-                if self.st.search.active && (if self.st.search.embedded(){crate::search::browser_toolbar(body,false).bar.contains(p)}else{self.hit_at(p).is_some_and(|h|h.id==wid("search.query"))}) {return Some(LRESULT(0));}
+                if self.st.search.active && self.hit_at(p).is_some_and(|h| h.id == wid("search.query")) { return Some(LRESULT(0)); }
                 let mouse_shortcut=source==services::wheel_input::Source::Mouse && self.st.settings.mouse_wheel_shortcuts && !shift && !self.input.down;
                 if mouse_shortcut && !self.expanded && body.contains(p) {
                     if self.search_gesture.feed(delta,clock::mono()) {
@@ -1665,8 +1700,6 @@ impl App {
         if before.web != self.st.settings.web {
             if self.st.ai.sites.selected.is_some_and(|s|s.configured(&self.st.settings).is_none()) { self.select_ai_site(None); }
             if before.web.adblocking!=self.st.settings.web.adblocking {
-                if let Some(c)=&self.st.ui.web.cancel{c.cancel();}
-                if self.st.settings.web.adblocking&&!self.locked&&!self.display_off&&!self.st.power.saver{crate::web_blocking::ensure(&mut self.st,self.sink.clone());}
                 self.refresh_web_blocking();
             }
         }
@@ -1774,17 +1807,15 @@ impl App {
             }
         }
         if before.addon_on("ai") && !self.st.ai_on() {
-            if self.st.ai.busy || self.st.ai.cancel.is_some() {
-                crate::ai::local(&mut self.st, &crate::ai::Action::Stop);
-            }
-            crate::ai::clear_ready(&mut self.st);
             self.st.ai.close_popovers();
             self.st.ai.full_open = false;
             self.ai_ctrl_watch = None;
-            self.ai_web=None;
-            self.st.ai.sites.attempted=false;self.st.ai.sites.working=false;self.st.ai.sites.web_ready=false;self.ai_web_resting=false;
+            self.ai_web = None;
+            self.st.ai.sites.attempted = false;
+            self.st.ai.sites.working = false;
+            self.st.ai.sites.web_ready = false;
+            self.ai_web_resting = false;
             self.ai_window = None;
-            self.ai_resize_hold = None;
             self.ai_reply_peek = false;
             if self.st.page == PageKind::Ai { self.set_page(PageKind::Addons); }
         }
@@ -1890,22 +1921,11 @@ impl App {
 
     pub fn on_event(&mut self, ev: AppEvent) {
         // Only events that change Settings content repaint the auxiliary window.
-        let refresh_settings = matches!(&ev, AppEvent::AdBlockingUpdated(_) | AppEvent::Ai(_) | AppEvent::Autostart(_) | AppEvent::FolderChosen { .. } | AppEvent::Update(_) | AppEvent::ForegroundApp(_));
+        let refresh_settings = matches!(&ev, AppEvent::Autostart(_) | AppEvent::FolderChosen { .. } | AppEvent::Update(_) | AppEvent::ForegroundApp(_));
         let now = clock::mono();
         self.st.now = now;
         let media_before = matches!(ev, AppEvent::Media(_) | AppEvent::MediaTimeline { .. }).then(|| self.media_snapshot());
         match ev {
-            AppEvent::AdBlockingUpdated(result)=>{
-                self.st.ui.web.downloading=false;self.st.ui.web.cancel=None;
-                let ready=result.is_ok();
-                self.st.ui.web.protection_status=match result{Ok(())=>"Protection ready. Reload open websites to apply all changes.".into(),Err(e)=>e};
-                crate::web_blocking::invalidate();self.refresh_web_blocking();
-                if ready {
-                    if self.ai_web.is_none(){self.st.ai.sites.attempted=false;}
-                    if self.search_web.is_none(){self.st.search.web_error.clear();}
-                    self.sync_ai_web();self.sync_search_web();
-                }
-            },
             AppEvent::SearchIcons(event)=>{
                 if self.st.search.icon_pending.as_ref().is_some_and(|p|p.request==event.request) {
                     let cancelled=self.st.search.icon_pending.take().unwrap().cancel.load(std::sync::atomic::Ordering::Relaxed);
@@ -1938,23 +1958,6 @@ impl App {
                 self.st.search.notice=match result{Ok(message)|Err(message)=>message};
                 if refresh{if let Some(p)=self.st.search.integrations_pending.take(){p.cancel.store(true,std::sync::atomic::Ordering::Relaxed);}self.start_search_integrations();}
             },
-            AppEvent::Ai(event) => {
-                let attached=matches!(&event,crate::ai::Event::Attached{..});
-                let reply_chat=match &event{crate::ai::Event::Reply{chat,..}=>Some(*chat),_=>None};
-                let showing_ai=(!self.st.search.active && self.expanded && self.st.page==PageKind::Ai) || self.ai_window.as_ref().is_some_and(|w|unsafe{IsWindowVisible(w.hwnd)}.as_bool() && !unsafe{IsIconic(w.hwnd)}.as_bool());
-                let notify=self.st.ai_on() && !(showing_ai && reply_chat==Some(self.st.ai.current.id));
-                crate::ai::apply(&mut self.st,event,notify);
-                if reply_chat == Some(self.st.ai.current.id) && !self.st.search.active && self.expanded && self.st.page == PageKind::Ai {
-                    self.reopen.interacted(PageKind::Ai, now);
-                }
-                if attached && self.st.ai_on() && !self.locked && !self.display_off {
-                    if let Some(w)=self.ai_window.as_mut(){w.focus_prompt(self.st.ai.draft.chars().count());}
-                    else if !self.st.search.active && self.expanded && self.st.page==PageKind::Ai {self.input.focused=Some(wid("ai.prompt"));self.input.caret=self.st.ai.draft.chars().count();self.focus_text();}
-                }
-                if let Some(w)=self.ai_window.as_ref(){w.invalidate();}
-                self.apply_fullscreen(now);
-                self.start_raises();
-            }
             AppEvent::Media(session) => {
                 let prev_key = self.st.media.as_ref().map(|m| m.track_key.clone());
                 match session {
@@ -2089,12 +2092,17 @@ impl App {
             AppEvent::Power(p) => {
                 let old = self.st.power;
                 self.st.power = p;
-                if p.saver {if let Some(cancel)=&self.st.ui.web.cancel {cancel.cancel();}}
                 if p.saver { self.focus_light = None; }
                 if p.saver {self.st.search.cancel();if self.search_web.is_some(){self.search_web=None;self.st.search.web_ready=false;self.st.search.web_visible=false;self.st.search.web_error="Web search is paused in battery saver.".into();self.st.search.navigation.loading=false;self.st.search.navigation.progress=0.0;}}
                 self.request_frame();
                 if old.saver && !p.saver {self.start_search_catalog(false);}
-                if old.saver != p.saver { if let Some(window) = self.ai_window.as_ref() { window.invalidate(); } }
+                if old.saver != p.saver {
+                    if let Some(window) = self.ai_window.as_ref() { window.invalidate(); }
+                    if let Some(qb) = self.browser_quickball.as_mut() { qb.set_saver(p.saver); }
+                    for rt in self.web_apps.values_mut() {
+                        if let Some(qb) = rt.quickball.as_mut() { qb.set_saver(p.saver); }
+                    }
+                }
                 if self.st.settings.hud_power && p.has_battery {
                     if p.on_ac != old.on_ac {
                         self.st.show_hud(HudKind::Charging { percent: p.percent, plugged: p.on_ac }, 2.2);
@@ -2121,16 +2129,6 @@ impl App {
             AppEvent::Foreground => {
                 let foreground=unsafe{GetForegroundWindow()};
                 if !foreground.is_invalid(){self.search_lost_activation(foreground);}
-                if let Some(previous)=self.ai_resize_hold {
-                    if previous.is_invalid() {
-                        // Destroying the popup may briefly leave no foreground
-                        // HWND. Record its return target before watching for a
-                        // subsequent app change; don't dismiss the handoff.
-                        if !foreground.is_invalid() && foreground!=self.hwnd {self.ai_resize_hold=Some(foreground);}
-                    } else if previous!=foreground && !foreground.is_invalid() && foreground!=self.hwnd {
-                        self.ai_resize_hold=None;self.pointer_left();
-                    }
-                }
                 self.start_raises();
             },
             AppEvent::ForegroundApp(app) => {
@@ -2144,16 +2142,10 @@ impl App {
                     self.request_frame();
                 }
             }
-            AppEvent::FilesDropped { owner, paths } if self.ai_drop_owner(owner.hwnd()) => {
-                self.drag_hover=false;self.st.drag_hover=false;self.drag_owner=None;
-                self.st.ai.close_popovers();
-                self.st.cmd(Command::Ai(crate::ai::Action::AttachFiles(paths)));
-                self.request_frame();
-            }
-            AppEvent::FilesDropped { .. } if self.expanded&&self.st.page==PageKind::Ai&&self.st.ai.sites.selected.is_some()=>{
-                // WebView2 owns file drops on the site itself. Dropping on our
-                // overlay must not attach to native chat or switch to Shelf.
-                self.drag_hover=false;self.st.drag_hover=false;self.drag_owner=None;
+            AppEvent::FilesDropped { .. } if self.expanded && self.st.page == PageKind::Ai => {
+                self.drag_hover = false;
+                self.st.drag_hover = false;
+                self.drag_owner = None;
             }
             AppEvent::FilesDropped { owner, .. } if owner.hwnd()!=self.hwnd => {},
             AppEvent::FilesDropped { paths, .. } if self.expanded && self.st.page == PageKind::Script && pages::script::take_drop(&mut self.st, &paths) => {
@@ -2177,22 +2169,17 @@ impl App {
                 pinfo!("shelf: {n} new item(s)");
             }
             AppEvent::DragHover { owner, on } => {
-                if on&&self.expanded&&self.st.page==PageKind::Ai&&self.st.ai.sites.selected.is_some(){return;}
-                let ai=self.ai_drop_owner(owner.hwnd());
+                if on && self.expanded && self.st.page == PageKind::Ai { return; }
                 if on {
-                    if owner.hwnd()!=self.hwnd && !ai {return;}
-                    self.drag_owner=Some(owner.hwnd());
-                }else{
-                    if self.drag_owner!=Some(owner.hwnd()){return;}
-                    self.drag_owner=None;
+                    if owner.hwnd() != self.hwnd { return; }
+                    self.drag_owner = Some(owner.hwnd());
+                } else {
+                    if self.drag_owner != Some(owner.hwnd()) { return; }
+                    self.drag_owner = None;
                 }
                 self.drag_hover = on;
                 self.st.drag_hover = on;
-                if on && ai {
-                    self.st.ai.close_popovers();
-                    self.collapse_due=false;unsafe{let _=KillTimer(self.hwnd,TIMER_COLLAPSE);}
-                    if let Some(w)=self.ai_window.as_ref(){w.invalidate();}
-                } else if on {
+                if on {
                     // Script handles text files; ordinary island pages use Shelf.
                     if !(self.expanded && self.st.page == PageKind::Script) {
                         self.st.page = PageKind::Shelf;
@@ -2352,24 +2339,6 @@ impl App {
         self.request_frame();
     }
 
-    fn open_ai_reply(&mut self, chat: u64) {
-        if !self.st.ai_on() { return; }
-        if self.st.ai.sites.selected.is_some(){self.select_ai_site(None);}
-        if self.st.ai.current.id!=chat {crate::ai::local(&mut self.st,&crate::ai::Action::Select(chat));}
-        crate::ai::clear_ready(&mut self.st);
-        self.st.ai.history=false;
-        self.st.ai.scroll_to_reply=self.st.ai.current.messages.iter().rposition(|m|m.role=="assistant");
-        self.open_ai(true);
-        if self.st.ai.full_open{return;}
-        self.reopen.interacted(PageKind::Ai, clock::mono());
-        self.ai_reply_peek=true;
-        self.expand();
-        self.collapse_due=false;
-        unsafe{let _=KillTimer(self.hwnd,TIMER_COLLAPSE);}
-        self.apply_fullscreen(self.st.now);
-        self.raise_topmost();
-    }
-
     /// (Re)start the hover dwell from `p`.
     fn arm_hover(&mut self, p: Point) {
         if !self.hover_opens() {
@@ -2393,42 +2362,17 @@ impl App {
         self.st.settings.open_on_hover && !self.input.ctrl && !self.st.foreground_app.as_ref().is_some_and(|app| app.maximized_here)
     }
 
-    fn resize_ai_chat(&mut self, height: f32, dragging: bool) {
-        let height = height.clamp(240.0, self.st.ai.max_island_height);
-        let changed = (height - self.st.ai.island_height).abs() > 0.5;
-        if changed && height<self.st.ai.island_height {
-            self.ai_resize_hold=Some(unsafe{GetForegroundWindow()});
-            self.collapse_due=false;
-            unsafe{let _=KillTimer(self.hwnd,TIMER_COLLAPSE);}
-        }
-        if changed {
-            self.st.ai.island_height = height;
-            self.st.ai.canvas_height = self.st.ai.canvas_height.max(height);
-            self.layout_surface();
-        }
-        // A grip must stay underneath the pointer in both directions. The
-        // chevron's discrete expand/compact action keeps its spring animation.
-        if dragging && !self.st.search.active && self.expanded && self.st.page == PageKind::Ai {
-            self.island.snap(self.geom_for(&Mode::Expanded(PageKind::Ai)));
-            self.collapse_due = false;
-        }
-        if changed { self.request_frame(); }
-    }
-
     fn collapse(&mut self) {
         self.workspace_dismiss=None;
         let closing_ai=self.expanded&&self.st.page==PageKind::Ai;
         if self.st.search.active {self.st.search.active=false;self.st.search.cancel();self.cancel_hover();self.park_search_web();}
         if self.expanded&&self.st.page==PageKind::Ai {
-            if !self.st.ai.full_open&&self.st.ai.sites.selected.is_none(){self.st.ai.close_workspace(self.st.settings.ai.resume);}
-            if let Some(page)=self.st.ai.return_page.take(){self.st.page=page;}
+            self.st.page = self.st.ai.return_page;
         }
         self.st.ai.close_popovers();
-        self.ai_resize_hold=None;
         self.ai_reply_peek=false;
         if self.expanded {
             self.expanded = false;
-            if !self.st.ai.full_open{pages::ai_markdown::clear();}
             if self.text_focus {
                 self.blur_text();
             }
@@ -2452,7 +2396,7 @@ impl App {
     /// Nothing holds the open island: no pointer on it, no pin, typing,
     /// file drag, press or Phone drop.
     fn free_to_collapse(&self) -> bool {
-        !self.hovering && !(self.st.search.active&&self.st.settings.search.keep_open) && !(self.expanded&&self.st.page==PageKind::Ai&&self.st.settings.ai.keep_open) && self.ai_resize_hold.is_none() && !self.st.ai.attaching && !self.st.pinned && !self.text_focus && !self.drag_hover && self.input.pressed_id.is_none() && !self.phone_holds()
+        !self.hovering && !(self.st.search.active&&self.st.settings.search.keep_open) && !(self.expanded&&self.st.page==PageKind::Ai&&self.st.settings.ai.keep_open) && !self.st.pinned && !self.text_focus && !self.drag_hover && self.input.pressed_id.is_none() && !self.phone_holds()
     }
 
     /// The pointer left the open island: it starts closing on the next frame,
@@ -2474,7 +2418,7 @@ impl App {
 
     /// A hold ended (see [`HOLD_GRACE_MS`]): close soon unless the pointer is on the island.
     fn maybe_schedule_collapse(&mut self) {
-        if self.expanded && !(self.st.search.active&&self.st.settings.search.keep_open) && !(self.expanded&&self.st.page==PageKind::Ai&&self.st.settings.ai.keep_open) && self.ai_resize_hold.is_none() && !self.hovering && !self.st.pinned && !self.text_focus && !self.drag_hover && !self.phone_holds() {
+        if self.expanded && !(self.st.search.active&&self.st.settings.search.keep_open) && !(self.expanded&&self.st.page==PageKind::Ai&&self.st.settings.ai.keep_open) && !self.hovering && !self.st.pinned && !self.text_focus && !self.drag_hover && !self.phone_holds() {
             unsafe {
                 SetTimer(self.hwnd, TIMER_COLLAPSE, HOLD_GRACE_MS.max(self.st.settings.collapse_delay_ms), None);
             }
@@ -2535,9 +2479,6 @@ impl App {
     /// also on battery saver (`lumo_core::sysmon::reads`). What it drops, the
     /// page drops too, so a minute from before never shows as the last one.
     fn tell_sysmon_rest(&mut self) {
-        if self.locked || self.display_off || self.st.power.saver {
-            if let Some(cancel)=&self.st.ui.web.cancel {cancel.cancel();}
-        }
         let rest = self.rest_now();
         if rest == self.sysmon_rest || self.selftest.is_some() {
             return;
@@ -2935,8 +2876,7 @@ impl App {
     /// (floating: its outline and the gap above it, see [`hit_mask_for`]).
     fn hovering_inside(&self, p: Point) -> bool {
         if self.expanded {
-            return if self.ai_picker_rect().is_some() { self.hit_mask().contains(p) }
-                else { self.island.canvas_rect_at(self.cx).contains(p) };
+            return self.island.canvas_rect_at(self.cx).contains(p);
         }
         if self.island.floating() {
             return self.hit_mask().contains(p);
@@ -2946,28 +2886,11 @@ impl App {
 
     /// Where the window takes the mouse now (see [`hit_mask_for`]).
     fn hit_mask(&self) -> HitMask {
-        if let Some(picker) = self.ai_picker_rect() {
-            let top = self.island.body_rect_at(self.cx).bottom();
-            let bridge = Rect::new(picker.x, top, picker.w, picker.bottom() - top);
-            return HitMask { rect: Some(self.island.canvas_rect_at(self.cx)), notch: None, pill: Some((bridge, 0.0)) };
-        }
         hit_mask_for(&self.island, self.cx, self.expanded, self.rests_hidden())
     }
 
-    fn ai_picker_rect(&self) -> Option<Rect> {
-        if self.st.search.active || !self.expanded || self.st.page != PageKind::Ai || !pages::ai::picker_below(&self.st) { return None; }
-        let body = self.island.body_rect_at(self.cx);
-        let y = body.bottom() + 8.0;
-        let available = (self.monitor.work.bottom - self.surface.y) as f32 / self.gfx.scale() - y - 12.0;
-        Some(pages::ai_models::popup_rect(&self.st, Rect::new(body.right() - pages::PAD - (body.w - 2.0 * pages::PAD).min(460.0), y,
-            (body.w - 2.0 * pages::PAD).min(460.0), available.clamp(120.0, 400.0))))
-    }
-
-    /// Include the small bridge to the picker, so moving between the island
-    /// and its list never looks like leaving the island.
     fn open_canvas_rect(&self) -> Rect {
-        let card = self.island.canvas_rect_at(self.cx);
-        self.ai_picker_rect().map_or(card, |picker| union_rect(card, picker))
+        self.island.canvas_rect_at(self.cx)
     }
 
     /// The closed island rests invisible, a strip at the top edge that only
@@ -3063,11 +2986,18 @@ impl App {
         if matches!(m,Mode::Expanded(_)) && self.st.search.view.is_some() {
             let available=(self.monitor.rect.right-self.monitor.rect.left) as f32/self.gfx.scale()-32.0;
             let web=self.st.search.embedded();let height=((self.monitor.work.bottom-self.monitor.top()) as f32/self.gfx.scale()-32.0).max(300.0);
-            return Geom::new((if web && self.st.settings.search.browser_wide{900.0}else{crate::search::WIDTH}).min(available).max(320.0),(if web{f32::from(self.st.settings.search.browser_height)}else{self.st.search.view.as_ref().map(|view|view.height(&self.st)).unwrap_or(crate::search::HEIGHT)}).min(height),if web{16.0}else if pill::on(self.st.settings.theme){40.0}else{30.0});
+            let view=self.st.search.view.as_ref().unwrap();
+            let (w,h,r)=if web {
+                (if self.st.settings.search.browser_wide{900.}else{crate::search::WIDTH},f32::from(self.st.settings.search.browser_height),16.)
+            }else{(view.width(),view.height(&self.st),if pill::on(self.st.settings.theme){28.}else{22.})};
+            return Geom::new(w.min(available),h.min(height),r);
         }
         if *m==Mode::Expanded(PageKind::Ai) {
             let available=(self.monitor.rect.right-self.monitor.rect.left) as f32/self.gfx.scale()-32.0;
-            return Geom::new(crate::search::WIDTH.min(available).max(320.0),self.st.ai.island_height.min(self.st.ai.max_island_height),if pill::on(self.st.settings.theme){40.0}else{30.0});
+            let max_h=((self.monitor.work.bottom-self.monitor.top()) as f32/self.gfx.scale()-32.0).max(360.0);
+            let w=if self.st.settings.ai.mobile{420.0_f32}else{560.0_f32}.min(available).max(320.0);
+            let h=self.st.ai.island_height.min(self.st.ai.max_island_height).min(max_h);
+            return Geom::new(w,h,if pill::on(self.st.settings.theme){30.0}else{22.0});
         }
         if *m == Mode::Aside {
             let rest = activities::geom(&activities::resting_mode(&self.st), &self.st);
@@ -3102,6 +3032,14 @@ impl App {
     }
 
     fn tick(&mut self) {
+        if self.eyes.tick(self.st.now,&mut self.st.settings.eyes,self.locked||self.display_off,self.st.power.saver,self.monitor.rect,self.gfx.scale(),self.services.as_ref()){
+            self.save_settings();
+        }
+        let status=self.eyes.status(&self.st.settings.eyes);
+        if self.st.eye_status!=status {
+            self.st.eye_status=status;
+            if let Some(w)=self.settings_window.as_ref().filter(|w|w.eyes_open()){w.invalidate();}
+        }
         let now = self.st.now;
         if let Some(h) = &self.st.hud {
             if now >= h.until {
@@ -3111,15 +3049,8 @@ impl App {
         if let Some(n) = &self.st.notice {
             if !self.expanded && !n.is_ai_reply() && now >= n.until {
                 self.st.notice = None;
-                if self.st.ai.ready_reply.is_none(){self.apply_fullscreen(now);}
+                self.apply_fullscreen(now);
             }
-        }
-        if let Some(ready)=self.st.ai.ready_reply.as_ref() {
-            let current=ready.chat==self.st.ai.current.id;
-            let exists=current || self.st.ai.chats.iter().any(|c|c.id==ready.chat);
-            let viewed=current && self.st.ai.sites.selected.is_none() && ((!self.st.search.active && self.expanded && self.st.page==PageKind::Ai) || self.ai_window.as_ref().is_some_and(|w|unsafe{IsWindowVisible(w.hwnd)}.as_bool() && !unsafe{IsIconic(w.hwnd)}.as_bool()));
-            if !exists || viewed {crate::ai::clear_ready(&mut self.st);self.apply_fullscreen(now);}
-            else if self.st.notice.is_none() {crate::ai::announce_ready(&mut self.st);self.apply_fullscreen(now);}
         }
         if self.st.ai.sites.ready.is_some(){
             if self.ai_site_visible(){crate::ai_sites::clear_ready(&mut self.st);}
@@ -3153,6 +3084,9 @@ impl App {
         if !self.expanded && !matches!(self.mode,Mode::Expanded(_)) && self.island.settled() && !self.st.search.active && self.st.search.view.is_some() {self.park_search_view();self.layout_surface();}
         if let Some(w)=self.ai_window.as_mut(){w.rest(self.locked||self.display_off||self.st.power.saver||self.widgets_open);}
         self.sync_ai_web();
+        if self.ai_site_visible() && self.st.ai.sites.selected.is_some() && !self.st.ai.sites.web_ready && self.st.ai.sites.error.is_empty(){
+            if let Some(w)=self.ai_window.as_ref(){w.invalidate();}
+        }
         let watch=self.st.ai_on() && self.hovering && !self.expanded && !self.locked && !self.display_off && !self.st.power.saver && !self.fullscreen_hidden && self.st.notice.is_none() && self.st.hud.is_none();
         if watch && self.ai_ctrl_watch.is_none(){self.input.ctrl=services::ai_shortcut::control_down();self.ai_ctrl_watch=services::ai_shortcut::Watch::start(self.hwnd).ok();}else if !watch{self.ai_ctrl_watch=None;}
         if !self.expanded && !matches!(self.mode,Mode::Expanded(_)) && self.island.settled() && self.st.ai.canvas_height>240.0{self.st.ai.canvas_height=240.0;self.layout_surface();}
@@ -3170,6 +3104,7 @@ impl App {
             self.run_commands(deferred);
             let (moving, live) = self.draw_lyrics_window(deferred);
             self.sync_search_web(); self.draw_browser_window(deferred);
+            self.sync_web_apps(); self.draw_web_apps(deferred);
             self.sync_search_suggestions();
             self.clock.set_divisor(if moving { 1 } else { ambient_divisor(self.clock.nominal_hz(), 30.0) });
             self.clock.set_active(moving || live);
@@ -3273,14 +3208,6 @@ impl App {
         // The Pill theme floats the island below the top edge.
         self.island.set_floating(pill::on(self.st.settings.theme).then_some(pill::TOP_GAP));
         self.island.step(dt, now);
-        // Only a real WM_MOUSEMOVE into the settled card may hand a resize
-        // back to hover. A cached pointer coordinate can be from before the
-        // card shrank and must not silently release its hold here.
-        let picker_room = !self.st.search.active && self.expanded && self.st.page == PageKind::Ai && pages::ai::picker_below(&self.st);
-        if picker_room != self.ai_picker_room {
-            self.ai_picker_room = picker_room;
-            self.layout_surface();
-        }
         self.sync_room();
         self.ensure_room();
         self.note_motion(retarget, rendered_at, period, dt as f64);
@@ -3289,7 +3216,6 @@ impl App {
         let (sw, sh) = (self.surface.w, self.surface.h);
         let body = self.island.body_rect_at(self.cx);
         let canvas_r = self.open_canvas_rect();
-        let ai_picker = self.ai_picker_rect();
         let geom = self.island.current();
         let content_alpha = self.island.content_alpha();
         // Clear what the island covered last frame as well as this one.
@@ -3344,9 +3270,6 @@ impl App {
                     // panel. Collapsed, only the visible shape takes the mouse.
                     // (The GPU renderer keeps this in its hit mask instead.)
                     canvas.fill_rect(self.island.canvas_rect_at(self.cx), Color::black(1.0 / 255.0));
-                    if let Some(picker) = ai_picker {
-                        canvas.fill_rect(Rect::new(picker.x, body.bottom(), picker.w, picker.bottom() - body.bottom()), Color::black(1.0 / 255.0));
-                    }
                 } else if let Some(r) = float_hit.filter(|_| !canvas.on_gpu()) {
                     // The gap above the floating pill (or the Hidden style's
                     // band at the top edge) takes the mouse too.
@@ -3403,7 +3326,7 @@ impl App {
 
                 // Incoming content settles down from the bezel as it fades in,
                 // as one layer, so its text doesn't re-hint every frame.
-                let mut out = if content_alpha < 1.0 || visibility < 1.0 {
+                let out = if content_alpha < 1.0 || visibility < 1.0 {
                     let grow = scale_about(pivot, CONTENT_SCALE_FROM + (1.0 - CONTENT_SCALE_FROM) * content_alpha);
                     let drop_by = if floating { pill::motion::CONTENT_DROP } else { CONTENT_DROP };
                     let xf = grow * Matrix3x2::translation(0.0, -drop_by * (1.0 - content_alpha));
@@ -3415,16 +3338,6 @@ impl App {
                 if morphing {
                     canvas.pop_shape_mask();
                     canvas.unclip();
-                }
-                if let Some(picker) = ai_picker {
-                    // This surface sits outside the chat's clip, on the same
-                    // renderer and input stream. No second window or worker.
-                    let mut ui = Ui::new(&mut canvas, &mut self.input, &mut hits, now);
-                    pages::ai::model_picker(&mut ui, &mut self.st, picker, false);
-                    out.0 |= ui.repaint_requested();
-                    out.1 |= ui.anim_requested();
-                    out.2 = ui.focus_request().or(out.2);
-                    out.3 |= ui.live_requested();
                 }
                 drop(canvas);
                 if let Err(e) = self.gfx.end() {
@@ -3483,6 +3396,8 @@ impl App {
         let ai_web_changed=self.sync_ai_web();
         let web_changed=self.sync_search_web();
         self.draw_browser_window(deferred);
+        self.sync_web_apps();
+        self.draw_web_apps(deferred);
 
         let (popup_moving, popup_live) = self.draw_lyrics_window(deferred);
         let focus_light_live = self.draw_focus_light();
@@ -3503,7 +3418,6 @@ impl App {
             // Run one final frame after settling so the transient Search
             // view and enlarged surface are released before the clock parks.
             || (!self.expanded && self.st.search.view.is_some())
-            || self.ai_picker_room != (!self.st.search.active && self.expanded && self.st.page == PageKind::Ai && pages::ai::picker_below(&self.st))
             || self.aside_visibility != aside_target
             // Commands run after drawing; keep the clock awake for a page
             // chosen by a tab click even when the old page was at rest.
@@ -3514,6 +3428,7 @@ impl App {
             || !self.st.cmds.is_empty()
             || self.outgoing.is_some()
             || self.page_anim.is_some()
+            || self.eyes.animating(self.st.power.saver)
             || popup_moving;
         // The display mode's rate, not the measured period: a divisor that
         // flips between 1 and 2 would be the uneven cadence it exists to avoid.
@@ -3525,7 +3440,10 @@ impl App {
         } else {
             ambient_divisor(hz, 30.0)
         });
-        self.clock.set_active(moving || eq_live || drift_live || popup_live || focus_light_live);
+        let web_loading = !self.st.power.saver
+            && ((self.ai_site_visible() && self.st.ai.sites.selected.is_some() && !self.st.ai.sites.web_ready && self.st.ai.sites.error.is_empty()) || (self.st.search.detached && !self.browser_minimized && !self.browser_resting && self.st.search.navigation.loading)
+                || self.web_apps.values().any(|r| !r.minimized && !r.resting && r.nav.loading));
+        self.clock.set_active(moving || eq_live || drift_live || popup_live || focus_light_live || web_loading);
         self.schedule_wake();
         if !self.log_queue.is_empty() {
             let lines = std::mem::take(&mut self.log_queue);
@@ -3613,6 +3531,9 @@ impl App {
                 next = Some(next.map_or(t, |n: f64| n.min(t)));
             }
         };
+        if self.st.settings.eyes.enabled && !self.locked && !self.display_off {
+            consider(self.eyes.next.max(now+0.01));
+        }
         if self.expanded&&self.text_focus&&!self.locked&&!self.display_off&&!self.widgets_open&&!self.st.power.saver&&unsafe{GetForegroundWindow()}==self.hwnd{
             if let Some(t)=self.input.caret_wake{consider(t+0.002);}
         }
@@ -3762,7 +3683,7 @@ impl App {
         self.refresh_time();
         if a == InlineAction::Hide {
             if self.st.notice.as_ref().is_some_and(|n|n.is_ai_reply()) {
-                if matches!(self.st.notice.as_ref().and_then(|n|n.action.as_ref()),Some(NoticeAction::OpenAiSite(_))){crate::ai_sites::clear_ready(&mut self.st);}else{crate::ai::clear_ready(&mut self.st);}self.apply_fullscreen(self.st.now);return;
+                crate::ai_sites::clear_ready(&mut self.st);self.apply_fullscreen(self.st.now);return;
             }
             // Gone at once, the way a notice leaves when its time is up.
             if let Some(n) = self.st.notice.as_mut() {
@@ -3866,11 +3787,6 @@ impl App {
         result
     }
 
-    fn ai_drop_owner(&self,owner:HWND)->bool{
-        self.st.ai_on()&&self.st.ai.sites.selected.is_none()&&!self.locked&&!self.display_off&&
-            ((owner==self.hwnd&&self.expanded&&!self.st.search.active&&self.st.page==PageKind::Ai)||
-             self.ai_window.as_ref().is_some_and(|w|w.hwnd==owner&&unsafe{IsWindowVisible(owner)}.as_bool()&&!unsafe{IsIconic(owner)}.as_bool()))
-    }
     fn ai_site_visible(&self)->bool{
         !self.locked&&!self.display_off&&!self.widgets_open&&!self.st.power.saver&&
         ((self.expanded&&self.st.page==PageKind::Ai&&!self.st.search.active&&!self.fullscreen_hidden)||
@@ -3882,7 +3798,7 @@ impl App {
     fn close_ai_host(&mut self){
         self.park_ai_parent();self.ai_window=None;self.st.ai.full_open=false;
         if self.expanded&&self.st.page==PageKind::Ai{self.collapse();}
-        if self.st.ai.sites.selected.is_none(){self.st.ai.close_workspace(self.st.settings.ai.resume);}self.sync_ai_web();self.request_frame();
+        self.sync_ai_web();self.request_frame();
     }
     fn return_ai_host(&mut self){
         self.park_ai_parent();self.ai_window=None;self.st.ai.full_open=false;self.open_ai(true);
@@ -3891,15 +3807,13 @@ impl App {
         for web in [&self.ai_web,&self.search_web].into_iter().flatten() {web.set_blocking(self.st.settings.web.adblocking);}
     }
     fn select_ai_site(&mut self,site:Option<crate::ai_sites::Site>){
-        let site=site.filter(|s|s.configured(&self.st.settings).is_some());
-        if site.is_none()&&self.st.ai.fresh_on_open{let temporary=self.st.ai.temporary;crate::ai::local(&mut self.st,&crate::ai::Action::New(temporary));self.st.ai.fresh_on_open=false;}
+        let site=site.unwrap_or_else(||crate::ai_sites::Site::from_key(&self.st.settings.ai.last_site));
+        self.st.settings.ai.last_site=site.key().into();
         self.ai_web=None;self.ai_web_resting=false;crate::ai_sites::clear_ready(&mut self.st);
-        self.st.ai.close_popovers();self.st.ai.sites=crate::ai_sites::State{selected:site,url:site.and_then(|s|s.configured(&self.st.settings)).map_or(String::new(),|s|s.url.clone()),..Default::default()};
+        self.st.ai.close_popovers();self.st.ai.sites=crate::ai_sites::State{selected:Some(site),url:site.url().into(),..Default::default()};
         self.input.focused=None;
-        if let Some(w)=self.ai_window.as_mut(){
-            if site.is_none(){let _=w.enable_file_drop(self.sink.clone());w.focus_prompt(self.st.ai.draft.chars().count());}
-            else{w.disable_file_drop();}w.invalidate();
-        }
+        if let Some(w)=self.ai_window.as_mut(){w.invalidate();}
+        self.st.cmd(Command::SaveSettings);
         self.sync_ai_web();self.request_frame();
     }
     fn sync_ai_web(&mut self)->bool{
@@ -3913,15 +3827,27 @@ impl App {
         if self.ai_web.is_none()&&visible&&!self.st.ai.sites.attempted{
             self.st.ai.sites.attempted=true;
             let url=if self.st.ai.sites.url.is_empty(){site.configured(&self.st.settings).map_or(site.url(),|s|s.url.as_str())}else{&self.st.ai.sites.url};
-            match crate::search_web::Browser::new_ai_filtered(self.hwnd,url,site,&self.st.settings.web){Ok(web)=>{self.ai_web=Some(web);self.ai_web_resting=false;self.st.ai.sites.error.clear();},Err(error)=>self.st.ai.sites.error=error}
+            let device = if self.st.settings.ai.mobile {
+                Some(lumo_core::web_apps::DeviceConfig::iphone())
+            } else {
+                Some(lumo_core::web_apps::DeviceConfig::desktop())
+            };
+            match crate::search_web::Browser::new_ai_with_device(self.hwnd,url,site,&self.st.settings.web,device){Ok(web)=>{self.ai_web=Some(web);self.ai_web_resting=false;self.st.ai.sites.error.clear();},Err(error)=>self.st.ai.sites.error=error}
         }
-        let (parent,bounds,scale,area)=if let Some(window)=self.ai_window.as_ref(){
-            let(bounds,scale)=window.page_bounds();(window.hwnd,bounds,scale,Rect::new(0.0,0.0,bounds.right as f32/scale,bounds.bottom as f32/scale))
+        let (parent,scale,area)=if let Some(window)=self.ai_window.as_ref(){
+            let(client,scale)=window.page_bounds();(window.hwnd,scale,Rect::new(0.0,0.0,client.right as f32/scale,client.bottom as f32/scale))
         }else{
             let scale=self.gfx.scale();let area=self.island.body_rect_at(self.cx);
-            (self.hwnd,RECT{left:(area.x*scale).round()as i32,top:(area.y*scale).round()as i32,right:(area.right()*scale).round()as i32,bottom:(area.bottom()*scale).round()as i32},scale,area)
+            (self.hwnd,scale,area)
         };
-        let radius=if self.ai_window.is_some(){crate::ai_window::CORNER_RADIUS}else{self.island.current().r};
+        let wr=crate::ai_sites::web_rect(area);
+        let bounds=RECT{
+            left:(wr.x*scale).round()as i32,
+            top:(wr.y*scale).round()as i32,
+            right:(wr.right()*scale).round()as i32,
+            bottom:(wr.bottom()*scale).round()as i32,
+        };
+        let radius=10.0;
         let Some(web)=self.ai_web.as_mut()else{self.st.ai.sites.web_ready=false;self.st.ai.sites.web_visible=false;return false;};
         if visible{web.clip_radius(radius);}
         let(ready,error)=web.status();self.st.ai.sites.web_ready=ready;self.st.ai.sites.error=error;
@@ -3938,10 +3864,10 @@ impl App {
         }}
         let reparented=web.parent()!=parent;
         if reparented{if let Err(error)=web.reparent(parent){self.st.ai.sites.error=error;return false;}}
-        if visible{let covers=crate::ai_sites::covers(area,true,self.st.ai.sites.menu,self.st.ai.sites.hint.is_some()).into_iter().map(|r|RECT{
-            left:((r.x-area.x)*scale).floor()as i32,top:((r.y-area.y)*scale).floor()as i32,
-            right:((r.right()-area.x)*scale).ceil()as i32,bottom:((r.bottom()-area.y)*scale).ceil()as i32,
-        }).collect();web.overlays(covers);}
+        if visible{let covers=crate::ai_sites::covers(area,true,self.st.ai.sites.menu,self.st.ai.sites.hint.is_some()).into_iter().map(|r|(RECT{
+            left:((r.x-wr.x)*scale).floor()as i32,top:((r.y-wr.y)*scale).floor()as i32,
+            right:((r.right()-wr.x)*scale).ceil()as i32,bottom:((r.bottom()-wr.y)*scale).ceil()as i32,
+        },14.0)).collect();web.overlays(covers);}
         let show=visible&&ready&&(self.ai_window.is_some()||self.island.settled())&&self.st.ai.sites.error.is_empty();
         let changed=self.st.ai.sites.web_visible!=show;self.st.ai.sites.web_visible=show;
         if visible{web.place_scaled(bounds,show,scale);}else{web.hide();}
@@ -3952,39 +3878,40 @@ impl App {
         if changed{if let Some(window)=self.ai_window.as_ref(){window.invalidate();}}
         changed
     }
-    fn open_ai(&mut self,preserve:bool) {
+    fn open_ai(&mut self,_preserve:bool) {
         if !self.st.ai_on()||self.locked||self.display_off{return;}
         if self.ai_window.is_some(){if let Some(w)=self.ai_window.as_ref(){w.show();}return;}
         if self.st.search.active{self.close_search();}self.park_search_view();
-        if self.st.ai.sites.selected.is_none()&&!preserve&&self.st.ai.fresh_on_open {let temporary=self.st.ai.temporary;crate::ai::local(&mut self.st,&crate::ai::Action::New(temporary));}
-        self.st.closed_view=Default::default();if self.st.ai.sites.selected.is_none(){self.st.ai.fresh_on_open=false;}self.st.ai.close_popovers();self.st.ai.canvas_height=self.st.ai.island_height;
-        if self.st.page!=PageKind::Ai {self.st.ai.return_page=Some(self.st.page);}
+        if self.st.ai.sites.selected.is_none(){
+            let site=crate::ai_sites::Site::from_key(&self.st.settings.ai.last_site);
+            self.st.ai.sites.selected=Some(site);
+            self.st.ai.sites.url=site.url().into();
+        }
+        self.st.closed_view=Default::default();self.st.ai.close_popovers();self.st.ai.canvas_height=self.st.ai.island_height;
+        if self.st.page!=PageKind::Ai {self.st.ai.return_page=self.st.page;}
         self.apply_page(PageKind::Ai,false);self.page_anim=None;self.ai_reply_peek=true;
-        if self.st.ai.previews.is_empty()&&self.st.ai.current.messages.iter().any(|m|m.attachments.iter().any(|a|a.mime.starts_with("image/"))){self.st.cmd(Command::Ai(crate::ai::Action::Previews));}
         self.layout_surface();self.expand();self.collapse_due=false;unsafe{let _=KillTimer(self.hwnd,TIMER_COLLAPSE);}
-        self.input.focused=self.st.ai.sites.selected.is_none().then(||wid("ai.prompt"));self.input.caret=self.st.ai.draft.chars().count();self.focus_workspace();self.sync_workspace_dismiss();self.apply_fullscreen(self.st.now);self.raise_topmost();self.sync_ai_web();self.request_frame();
+        self.input.focused=None;self.focus_workspace();self.sync_workspace_dismiss();self.apply_fullscreen(self.st.now);self.raise_topmost();self.sync_ai_web();self.request_frame();
     }
     fn open_ai_window(&mut self) {
         if !self.st.ai_on() { return; }
-        if self.ai_window.is_none(){match crate::ai_window::AiWindow::with_config(&self.st.settings.ai){Ok(mut w)=>{if let Err(e)=w.enable_file_drop(self.sink.clone()){pwarn!("AI file drop: {e}");}self.ai_window=Some(w);},Err(e)=>{self.st.ai.error=format!("Couldn't open full chat: {e}");return;}}}
-        self.st.ai.full_open=true;if let Some(w)=self.ai_window.as_mut(){if self.st.ai.sites.selected.is_none(){w.focus_prompt(self.st.ai.draft.chars().count());}else{w.disable_file_drop();}w.show();}self.collapse();self.sync_ai_web();
+        if self.st.ai.sites.selected.is_none(){
+            let site=crate::ai_sites::Site::from_key(&self.st.settings.ai.last_site);
+            self.st.ai.sites.selected=Some(site);
+            self.st.ai.sites.url=site.url().into();
+        }
+        if self.ai_window.is_none(){match crate::ai_window::AiWindow::with_config(&self.st.settings.ai){Ok(w)=>self.ai_window=Some(w),Err(e)=>{pwarn!("Couldn't open AI window: {e}");return;}}}
+        self.st.ai.full_open=true;if let Some(w)=self.ai_window.as_mut(){w.show();}self.collapse();self.sync_ai_web();
     }
     pub fn handle_ai_window(&mut self,hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->Option<LRESULT> {
         if !self.ai_window.as_ref().is_some_and(|w|w.hwnd==hwnd){return None;}
-        if msg==WM_KEYDOWN&&wp.0==VK_ESCAPE.0 as usize&&self.st.ai.sites.selected.is_some()&&self.st.ai.sites.menu{
+        if msg==WM_KEYDOWN&&wp.0==VK_ESCAPE.0 as usize&&self.st.ai.sites.menu{
             self.st.ai.sites.menu=false;if let Some(web)=self.ai_web.as_ref(){web.focus();}if let Some(window)=self.ai_window.as_ref(){window.invalidate();}self.request_frame();return Some(LRESULT(0));
         }
         if msg==crate::ai_window::CHECK_ACTIVATION {if !self.locked&&!self.display_off&&!self.st.power.saver&&!self.widgets_open{let next=unsafe{GetForegroundWindow()};if !next.is_invalid(){self.handle_ai_window(hwnd,WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(next.0 as isize));}}return Some(LRESULT(0));}
-        if msg==WM_KEYDOWN&&self.st.ai.sites.selected.is_none(){if let Some(field)=crate::ai::workspace_key(&mut self.st,wp.0 as u32,unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0,unsafe{GetKeyState(VK_SHIFT.0 as i32)}<0){if let Some(w)=self.ai_window.as_mut(){w.focus_field(field,0);}self.request_frame();return Some(LRESULT(0));}}
-        if self.st.ai.sites.selected.is_none() && (msg==WM_PASTE || (msg==WM_KEYDOWN && wp.0==VK_V.0 as usize && unsafe{GetKeyState(VK_CONTROL.0 as i32)}<0)) && crate::ai::paste_attachment(&mut self.st,self.ai_window.as_ref().is_some_and(|w|w.prompt_focused()),services::ai::clipboard_has_attachment) {
-            self.request_frame();return Some(LRESULT(0));
-        }
-        if msg==WM_KEYDOWN && wp.0==VK_ESCAPE.0 as usize && (self.st.ai.model_menu || self.st.ai.reasoning_menu || self.st.ai.attach_menu || self.st.ai.sites.menu) {
-            self.st.ai.dismiss_popup();if let Some(w)=self.ai_window.as_mut(){if self.st.ai.model_menu{w.focus_field(wid("ai.model-search"),0);}else{w.focus_prompt(self.st.ai.draft.chars().count());}}self.request_frame();return Some(LRESULT(0));
-        }
         if msg==WM_KEYDOWN&&wp.0==VK_ESCAPE.0 as usize{self.handle_ai_window(hwnd,WM_CLOSE,WPARAM(0),LPARAM(0));return Some(LRESULT(0));}
         let next=HWND(lp.0 as *mut _);
-        let outside=msg==WM_ACTIVATE&&(wp.0&0xffff)as u32==WA_INACTIVE&&!self.st.settings.ai.keep_open&&!self.st.ai.attaching&&next!=hwnd&&!unsafe{IsChild(hwnd,next)}.as_bool()&&unsafe{GetAncestor(next,GA_ROOTOWNER)}!=hwnd;
+        let outside=msg==WM_ACTIVATE&&(wp.0&0xffff)as u32==WA_INACTIVE&&!self.st.settings.ai.keep_open&&next!=hwnd&&!unsafe{IsChild(hwnd,next)}.as_bool()&&unsafe{GetAncestor(next,GA_ROOTOWNER)}!=hwnd;
         if msg==WM_CLOSE || outside {
             self.close_ai_host();return Some(LRESULT(0));
         }
@@ -4012,8 +3939,8 @@ impl App {
         self.layout_surface();self.request_frame();
     }
     fn focus_browser_field(&mut self,id:crate::ui::WidgetId,length:usize){
-        self.st.search.address_editing=id==wid("search.query");
-        if let Some(window)=self.browser_window.as_mut(){window.focus_field(id,length);}
+        self.st.search.address_editing=id==wid("chrome.address")||id==wid("search.query");
+        if let Some(window)=self.browser_window.as_mut(){window.focus_field(id,length,id==wid("chrome.address"));}
         else{self.input.focused=Some(id);self.input.caret=length;self.input.selection_all=false;self.input.selection_anchor=None;self.input.selection_owner=Some(id);self.focus_workspace();unsafe{let _=SetFocus(self.hwnd);}}
     }
     fn focus_home(&mut self){
@@ -4022,11 +3949,80 @@ impl App {
         else{self.input.focused=None;self.focus_workspace();unsafe{let _=SetFocus(self.hwnd);}}
     }
     fn open_browser(&mut self){
-        if !self.st.settings.search.web||self.locked||self.display_off{return;}
-        if self.st.settings.search.resume_page&&self.st.search.web_url.is_some(){
-            if self.st.search.detached{self.close_search();if let Some(w)=self.browser_window.as_ref(){w.focus();}}
-            else{self.switch_search_browser(true);}
-        }else{self.search_web=None;self.st.search.home_return=None;self.open_browser_home(false);if self.st.search.detached{self.close_search();}}
+        let initial = if !self.st.settings.web.last_url.trim().is_empty()
+            && lumo_core::web::valid_url(&self.st.settings.web.last_url)
+        {
+            self.st.settings.web.last_url.clone()
+        } else {
+            crate::browser_home::URL.into()
+        };
+        self.open_browser_at(&initial);
+    }
+    fn open_browser_at(&mut self, url: &str) {
+        if !self.st.settings.search.web || self.locked || self.display_off { return; }
+        self.close_search();
+        if self.browser_window.is_some() {
+            if self.browser_minimized {
+                self.restore_browser();
+            } else if let Some(w) = self.browser_window.as_ref() {
+                w.focus();
+            }
+            if url != crate::browser_home::URL && lumo_core::web::valid_url(url) {
+                self.navigate_browser(url.to_string());
+            }
+            return;
+        }
+        let pos = self.st.settings.web.window_x.zip(self.st.settings.web.window_y);
+        let aot = self.st.settings.web.always_on_top;
+        let window = match crate::browser_window::BrowserWindow::new_web(
+            self.hwnd,
+            crate::browser_window::WebWindowKind::Browser,
+            "Lumo Browser",
+            self.st.settings.search.mini_width,
+            self.st.settings.search.mini_height,
+            pos,
+            aot,
+        ) {
+            Ok(w) => w,
+            Err(e) => { pwarn!("browser window: {e}"); return; }
+        };
+        let hwnd = window.hwnd;
+        self.browser_window = Some(window);
+        self.browser_minimized = false;
+        self.browser_quickball = None;
+        self.browser_resting = false;
+        self.st.search.detached = true;
+        self.st.search.web_url = Some(url.to_string());
+        self.st.search.address = if url == crate::browser_home::URL { String::new() } else { url.to_string() };
+        self.st.search.address_dirty = false;
+        self.st.search.web_error.clear();
+        if url == crate::browser_home::URL {
+            self.search_web = None;
+            self.st.search.web_ready = true;
+            self.st.search.web_visible = false;
+            self.st.search.navigation = crate::search_web::Navigation { url: url.to_string(), ..Default::default() };
+        } else {
+            self.st.search.web_ready = false;
+            self.st.search.web_visible = false;
+            self.st.search.navigation = crate::search_web::Navigation { url: url.to_string(), loading: true, progress: 0.08, ..Default::default() };
+            let dev = self.st.settings.web.last_device.clone();
+            if self.st.power.saver {
+                self.st.search.web_error = "Browser is paused in battery saver.".into();
+                self.st.search.navigation.loading = false;
+                self.st.search.navigation.progress = 0.0;
+            } else {
+                match crate::search_web::Browser::new_with_device(hwnd, url, &self.st.settings.web, Some(dev)) {
+                    Ok(b) => self.search_web = Some(b),
+                    Err(e) => {
+                        self.st.search.web_error = e;
+                        self.st.search.navigation.loading = false;
+                        self.st.search.navigation.progress = 0.0;
+                    }
+                }
+            }
+        }
+        if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); w.focus(); }
+        self.request_frame();
     }
     fn open_browser_home(&mut self,remember:bool){
         if !self.st.settings.search.web||self.locked||self.display_off{return;}
@@ -4037,29 +4033,25 @@ impl App {
         self.st.search.navigation=crate::search_web::Navigation{url:crate::browser_home::URL.into(),title:String::new(),back:self.st.search.home_return.is_some(),..Default::default()};
         self.st.search.address.clear();self.st.search.address_dirty=false;self.st.search.address_suggestions.clear();self.st.search.suggestions.cancel();
         self.focus_home();
-        if let Some(w)=self.browser_window.as_mut(){w.mark_dirty();}self.layout_surface();self.request_frame();
+        if let Some(w)=self.browser_window.as_mut(){w.mark_dirty();}self.request_frame();
     }
     fn navigate_browser(&mut self,url:String){
         if url==crate::browser_home::URL{self.open_browser_home(true);return;}
+        if !lumo_core::web::valid_url(&url){return;}
         self.st.search.address_editing=false;self.st.search.address_suggestions.clear();self.st.search.suggestions.cancel();
+        self.st.settings.web.last_url=url.clone();
+        self.st.cmd(Command::SaveSettings);
         if let Some(w)=self.browser_window.as_mut(){w.blur_address();}
         if let Some(browser)=self.search_web.as_ref(){
             let returning=crate::browser_home::is_home(&self.st)&&self.st.search.home_return.as_deref()==Some(url.as_str());
             let _=browser.resume();self.browser_resting=false;if !returning{browser.navigate(&url);}
             self.st.search.web_url=Some(url.clone());self.st.search.launcher_mode=false;self.st.search.address=url;self.st.search.address_dirty=false;self.input.focused=None;
             self.st.search.navigation=browser.navigation();if let Some(w)=self.browser_window.as_mut(){w.mark_dirty();}
-        }else if self.st.search.detached{self.restart_mini_browser(url);}else{self.execute_search(lumo_core::search::Target::Web{query:String::new(),url});}
+        }else if self.st.search.detached{self.restart_mini_browser(url);}else{self.open_browser_at(&url);}
         self.request_frame();
     }
     fn complete_address_suggestion(&mut self)->bool{
-        if !self.st.search.address_editing{return false;}
-        let index=self.st.search.address_selected.unwrap_or(0);
-        let Some(text)=self.st.search.address_suggestions.get(index).cloned()else{return false;};
-        self.st.search.address=text;self.st.search.address_dirty=true;self.st.search.address_selected=None;self.st.search.address_suggestions.clear();self.st.search.suggestions.cancel();
-        let length=self.st.search.address.chars().count();
-        if let Some(window)=self.browser_window.as_mut(){window.complete_address(length);}
-        else{self.input.focused=Some(wid("search.query"));self.input.caret=length;self.input.selection_all=false;self.input.selection_anchor=None;self.input.selection_owner=Some(wid("search.query"));}
-        self.request_frame();true
+        false
     }
     fn open_search(&mut self) {
         if self.locked || self.display_off {return;}
@@ -4095,13 +4087,13 @@ impl App {
     /// focus back. WebView child windows belong to the same surface.
     fn search_lost_activation(&mut self,next:HWND) {
         let ai=self.expanded&&self.st.page==PageKind::Ai&&!self.st.search.active;
-        if !(self.st.search.active||ai) || self.st.search.context_menu || (ai&&(self.st.ai.attaching)) || next==self.hwnd || unsafe{IsChild(self.hwnd,next)}.as_bool() || unsafe{GetAncestor(next,GA_ROOTOWNER)}==self.hwnd{return;}
+        if !(self.st.search.active||ai) || self.st.search.context_menu || next==self.hwnd || unsafe{IsChild(self.hwnd,next)}.as_bool() || unsafe{GetAncestor(next,GA_ROOTOWNER)}==self.hwnd{return;}
         self.text_focus=false;self.input.focused=None;self.set_noactivate(true);
         if ai {if !self.st.settings.ai.keep_open{self.collapse();}}else if !self.st.settings.search.keep_open{self.close_search();}
         self.request_frame();
     }
     fn sync_workspace_dismiss(&mut self) {
-        let open=self.expanded&&(if self.st.search.active{!self.st.settings.search.keep_open&&!self.st.search.context_menu}else{self.st.page==PageKind::Ai&&!self.st.settings.ai.keep_open&&!self.st.ai.attaching});
+        let open=self.expanded&&(if self.st.search.active{!self.st.settings.search.keep_open&&!self.st.search.context_menu}else{self.st.page==PageKind::Ai&&!self.st.settings.ai.keep_open});
         if open&&!self.locked&&!self.display_off&&!self.widgets_open {
             if self.workspace_dismiss.is_none(){self.workspace_dismiss=services::workspace_dismiss::Watch::start(self.hwnd).ok();}
         }else{self.workspace_dismiss=None;}
@@ -4156,6 +4148,7 @@ impl App {
         self.request_frame();
     }
     fn start_search_integrations(&mut self){
+        if self.st.search.launcher_mode{return;}
         if self.locked || self.display_off || self.st.power.saver || self.widgets_open || !self.st.search.active || self.selftest.is_some(){return;}
         if let Some(p)=self.st.search.integrations_pending.as_ref(){if !p.cancel.load(std::sync::atomic::Ordering::Relaxed){return;}}
         self.st.search.integrations_pending=None;
@@ -4172,6 +4165,11 @@ impl App {
     }
     fn execute_search(&mut self,target:lumo_core::search::Target) {
         use lumo_core::search::Target;
+        if let Target::WebApp { id, .. } = &target {
+            if let Some(entry)=crate::search::entries(&self.st).into_iter().find(|e|e.target==target){self.record_search(&entry);}
+            self.open_web_app(id);
+            return;
+        }
         if !matches!(target,Target::App(_)|Target::Windows(_)|Target::Web{..}){
             if self.st.search.action_pending{return;}
             let Some(entry)=crate::search::entries(&self.st).into_iter().find(|e|e.target==target && e.enabled(&self.st.settings.search))else{return;};
@@ -4180,20 +4178,9 @@ impl App {
         }
         if let Target::Web{url,..}=&target{
             if !self.st.settings.search.web{return;}
-            if url==crate::browser_home::URL{self.record_search(&lumo_core::search::browser_entry());self.open_browser();return;}
-            if self.st.search.detached {
-                if let Some(browser)=self.search_web.as_ref(){browser.navigate(url);self.st.search.address=url.clone();self.st.search.address_dirty=false;}
-                else {self.restart_mini_browser(url.clone());}
-                self.close_search();if let Some(window)=self.browser_window.as_ref(){window.focus();}self.request_frame();return;
-            }
-            let transition=self.st.search.view.as_ref().map(|v|v.query.clone()).unwrap_or_default();
-            self.st.search.suggestions.cancel();
-            self.close_search_web();self.st.search.browser_transition=Some(self.st.now);self.st.search.transition_query=transition;
-            self.st.search.launcher_mode=false;
-            self.st.search.web_url=Some(url.clone());self.st.search.address=url.clone();self.st.search.navigation=crate::search_web::Navigation{url:url.clone(),loading:true,progress:0.08,..Default::default()};self.input.focused=None;self.st.search.web_ready=false;
-            if self.st.power.saver{self.st.search.web_error="Web search is paused in battery saver.".into();self.st.search.navigation.loading=false;self.st.search.navigation.progress=0.0;}
-            else{match crate::search_web::Browser::new_filtered(self.hwnd,url,&self.st.settings.web){Ok(browser)=>self.search_web=Some(browser),Err(error)=>{self.st.search.web_error=error;self.st.search.navigation.loading=false;self.st.search.navigation.progress=0.0;}}}
-            self.layout_surface_for(if self.st.settings.search.browser_wide{960.0}else{crate::search::WIDTH+60.0},f32::from(self.st.settings.search.browser_height)+60.0);self.request_frame();return;
+            self.record_search(&lumo_core::search::browser_entry());
+            if url==crate::browser_home::URL{self.open_browser();}else{self.open_browser_at(url);}
+            return;
         }
         if let Some(entry)=crate::search::entries(&self.st).into_iter().find(|e|e.target==target){self.record_search(&entry);}
         self.close_search();
@@ -4207,9 +4194,7 @@ impl App {
         if !self.st.search.active || self.st.search.context_menu || self.st.search.embedded(){return;}
         let id=point.and_then(|p|self.hit_at(p).map(|h|h.id));
         let Some(view)=self.st.search.view.as_mut()else{return;};
-        let entry=if id==Some(wid("search.web")) {
-            crate::search::web_entry(&view.query,self.st.settings.search.engine)
-        }else if let Some(id)=id{view.result_at(id)}else if point.is_none(){view.selected()}else{None};
+        let entry=if let Some(id)=id{view.result_at(id)}else if point.is_none(){view.selected()}else{None};
         let Some(entry)=entry else{return;};
         let body=self.island.body_rect_at(self.cx);let p=point.unwrap_or(Point::new(body.x+80.0,body.y+96.0));let scale=self.gfx.scale();let mut screen=POINT{x:(p.x*scale).round()as i32,y:(p.y*scale).round()as i32};unsafe{let _=windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd,&mut screen);}
         self.st.search.context_menu=true;self.sync_workspace_dismiss();deferred.push(Deferred::SearchMenu(entry,screen));self.request_frame();
@@ -4235,87 +4220,719 @@ impl App {
         }
         self.request_frame();
     }
-    fn close_search_web(&mut self){self.search_web=None;self.browser_window=None;self.browser_resting=false;self.st.search.detached=false;self.st.search.browser_transition=None;self.st.search.web_url=None;self.st.search.web_ready=false;self.st.search.web_visible=false;self.st.search.web_error.clear();self.st.search.navigation=Default::default();self.st.search.address.clear();self.st.search.address_dirty=false;self.st.search.address_editing=false;self.st.search.address_suggestions.clear();self.st.search.address_selected=None;self.st.search.suggestions.cancel();}
+    fn close_search_web(&mut self){self.search_web=None;self.browser_window=None;self.browser_quickball=None;self.browser_minimized=false;self.browser_resting=false;self.st.search.detached=false;self.st.search.browser_transition=None;self.st.search.web_url=None;self.st.search.web_ready=false;self.st.search.web_visible=false;self.st.search.web_error.clear();self.st.search.navigation=Default::default();self.st.search.address.clear();self.st.search.address_dirty=false;self.st.search.address_editing=false;self.st.search.address_suggestions.clear();self.st.search.address_selected=None;self.st.search.suggestions.cancel();}
     fn sync_search_web(&mut self)->bool{
-        let settled=self.island.settled() && self.island.target()==self.geom_for(&self.target_mode());
-        if self.search_web.as_ref().is_some_and(|b|b.discarded()){self.search_web=None;self.st.search.web_ready=false;}
-        if !self.st.search.active && !self.st.search.detached{return false;}
-        if self.st.search.launcher_mode&&!self.st.search.detached {
-            if !self.browser_resting{if let Some(browser)=self.search_web.as_mut(){browser.hide();if !browser.pause(){self.search_web=None;}}self.browser_resting=true;}
-            let changed=self.st.search.web_visible;self.st.search.web_visible=false;return changed;
+        if let Some(w)=self.browser_window.as_ref(){
+            let iconic=unsafe{IsIconic(w.hwnd)}.as_bool();
+            if iconic && !self.browser_minimized {self.minimize_browser();}
         }
+        if self.search_web.as_ref().is_some_and(|b|b.discarded()){self.search_web=None;self.st.search.web_ready=false;}
+        if let Some(b)=self.search_web.as_ref(){
+            let n=b.alert_state(self.st.settings.web.alerts,self.browser_minimized);
+            if let Some(q)=self.browser_quickball.as_mut(){q.badge(n,self.st.settings.web.badge);}
+        }
+        if !self.st.search.detached || self.browser_minimized { return false; }
+        let away=self.locked || self.display_off || self.widgets_open || self.st.power.saver || self.browser_window.as_ref().is_some_and(|w|unsafe{IsIconic(w.hwnd)}.as_bool());
         if crate::browser_home::is_home(&self.st){
-            let away=self.locked||self.display_off||self.widgets_open||self.st.power.saver||self.browser_window.as_ref().is_some_and(|w|unsafe{IsIconic(w.hwnd)}.as_bool());
-            if let Some(window)=self.browser_window.as_mut(){if away{window.hide();}else if self.browser_resting{window.mark_dirty();}}
+            if let Some(window)=self.browser_window.as_mut(){window.set_theme_color(None);if away{window.hide();}else if self.browser_resting{window.show();}}
             self.browser_resting=away;let changed=self.st.search.web_visible;self.st.search.web_visible=false;self.st.search.web_ready=true;return changed;
         }
-        if !self.st.search.detached&&self.browser_resting {self.browser_resting=false;if let Some(browser)=self.search_web.as_ref(){let _=browser.resume();}}
-        if self.st.search.detached {
-            let away=self.locked || self.display_off || self.widgets_open || self.st.power.saver || self.browser_window.as_ref().is_some_and(|w|unsafe{IsIconic(w.hwnd)}.as_bool());
-            if away {
-                if let Some(window)=self.browser_window.as_mut(){window.hide();}
-                if !self.browser_resting {self.browser_resting=true;if self.search_web.as_mut().is_some_and(|b|!b.pause()){self.search_web=None;}}
-                let changed=self.st.search.web_visible;self.st.search.web_visible=false;return changed;
-            }
-            if self.browser_resting {
-                self.browser_resting=false;
-                if let Some(browser)=self.search_web.as_ref(){let _=browser.resume();}
-                else if let Some(url)=self.st.search.web_url.as_deref(){match crate::search_web::Browser::new_filtered(self.hwnd,url,&self.st.settings.web){Ok(mut b)=>{if let Some(w)=self.browser_window.as_ref(){let _=b.reparent(w.hwnd);}self.search_web=Some(b);self.st.search.web_error.clear();},Err(e)=>self.st.search.web_error=e}}
-                if let Some(w)=self.browser_window.as_mut(){w.mark_dirty();}
-            }
+        if away {
+            if let Some(window)=self.browser_window.as_mut(){window.hide();}
+            if !self.browser_resting {self.browser_resting=true;if self.search_web.as_mut().is_some_and(|b|!b.pause()){self.search_web=None;}}
+            let changed=self.st.search.web_visible;self.st.search.web_visible=false;return changed;
         }
-        let Some(browser)=self.search_web.as_mut()else{return false;};let (ready,error)=browser.status();self.st.search.web_ready=ready;self.st.search.web_error=error;
+        if self.browser_resting {
+            self.browser_resting=false;
+            if let Some(browser)=self.search_web.as_ref(){let _=browser.resume();}
+            else if let (Some(url),Some(w))=(self.st.search.web_url.clone(),self.browser_window.as_ref()){
+                let dev=self.st.settings.web.last_device.clone();
+                match crate::search_web::Browser::new_with_device(w.hwnd,&url,&self.st.settings.web,Some(dev)){Ok(b)=>{self.search_web=Some(b);self.st.search.web_error.clear();},Err(e)=>self.st.search.web_error=e}
+            }
+            if let Some(w)=self.browser_window.as_mut(){w.show();}
+        }
+        let Some(browser)=self.search_web.as_mut()else{return false;};
+        let (ready,error)=browser.status();self.st.search.web_ready=ready;self.st.search.web_error=error;
+        if ready && self.st.settings.web.reset_legacy_notification_denies {
+            browser.reset_denied_notifications();
+            self.st.settings.web.reset_legacy_notification_denies=false;
+            self.st.cmd(Command::SaveSettings);
+        }
         let navigation=browser.navigation();
         let updated=self.st.search.navigation!=navigation;
-        if navigation.url!=self.st.search.navigation.url && !self.st.search.address_dirty {self.st.search.address=navigation.url.clone();}
+        if navigation.url!=self.st.search.navigation.url && !self.st.search.address_dirty {
+            self.st.search.address=navigation.url.clone();
+            if lumo_core::web::valid_url(&navigation.url) {
+                self.st.settings.web.last_url=navigation.url.clone();
+                self.st.cmd(Command::SaveSettings);
+            }
+        }
         self.st.search.web_url=Some(navigation.url.clone());self.st.search.navigation=navigation;
-        let bounds=if let Some(window)=self.browser_window.as_ref(){window.page_bounds().0}else{let page=crate::search::snapped_web_rect(self.island.body_rect_at(self.cx),self.gfx.scale());let scale=self.gfx.scale();RECT{left:(page.x*scale).round()as i32,top:(page.y*scale).round()as i32,right:(page.right()*scale).round()as i32,bottom:(page.bottom()*scale).round()as i32}};
-        let transition_ready=self.st.search.browser_transition.is_none_or(|t|self.st.now-t>=0.22);
-        let visible=(self.st.search.active || self.st.search.detached) && ready && transition_ready && (settled || self.st.search.detached) && self.st.search.web_error.is_empty() && !self.locked && !self.display_off && !self.st.power.saver;
-        let scale=self.browser_window.as_ref().map_or(self.gfx.scale(),|w|w.page_bounds().1);
-        let body=if let Some(window)=self.browser_window.as_ref(){let mut r=RECT::default();unsafe{let _=GetClientRect(window.hwnd,&mut r);}Rect::new(0.0,0.0,r.right as f32/scale,r.bottom as f32/scale)}else{self.island.body_rect_at(self.cx)};
-        browser.clip_radius(crate::search::web_radius(&self.st));
-        browser.cover_top(crate::search::address_cover(&self.st,body,scale));
+        let (bounds,scale)=self.browser_window.as_ref().map_or((RECT::default(),self.gfx.scale()),|w|w.page_bounds());
+        let visible=ready && self.st.search.web_error.is_empty() && !self.locked && !self.display_off && !self.st.power.saver;
+        if let Some(w)=self.browser_window.as_mut(){w.set_theme_color(browser.theme_color());}
+        let overlays=self.browser_window.as_ref().map_or_else(Vec::new,|w|w.overlay_rects_px(self.st.settings.web.custom_devices.len()));
+        browser.clip_radius(crate::web_chrome::VIEW_RADIUS);
+        browser.cover_top(0);
+        browser.overlays(overlays);
         let changed=self.st.search.web_visible!=visible;self.st.search.web_visible=visible;browser.place_scaled(bounds,visible,scale);
+        if let Some(qb)=self.browser_quickball.as_mut(){if let Some(img)=browser.favicon(){qb.set_favicon(Some(img));}}
         if let Some(window)=self.browser_window.as_mut(){if changed || updated{window.mark_dirty();}}
         changed
     }
     fn toggle_mini_browser(&mut self) {
-        self.st.search.browser_transition=None;
-        if self.st.search.detached {
-            if let Some(browser)=self.search_web.as_mut(){if let Err(e)=browser.reparent(self.hwnd){pwarn!("browser return: {e}");return;}}
-            self.browser_window=None;self.st.search.detached=false;self.st.search.web_visible=false;
-            self.open_search();self.switch_search_browser(true);
-        } else {
-            if self.st.search.web_url.is_none() || self.locked || self.display_off || self.st.power.saver{return;}
-            let window=match crate::browser_window::BrowserWindow::new(self.hwnd,&self.st.settings.search){Ok(w)=>w,Err(e)=>{pwarn!("mini browser: {e}");return;}};
-            if let Some(browser)=self.search_web.as_mut(){if let Err(e)=browser.reparent(window.hwnd){pwarn!("mini browser: {e}");return;}}
-            self.browser_window=Some(window);self.st.search.detached=true;self.st.search.web_visible=false;
-            self.collapse();
-        }
-        self.request_frame();
+        if self.browser_window.is_some(){self.close_search_web();}else{self.open_browser();}
     }
     fn restart_mini_browser(&mut self,url:String){
         self.search_web=None;self.st.search.web_url=Some(url.clone());self.st.search.address=url.clone();self.st.search.address_dirty=false;
         self.st.search.web_ready=false;self.st.search.web_visible=false;self.st.search.web_error.clear();
         self.st.search.navigation=crate::search_web::Navigation{url:url.clone(),loading:true,progress:0.08,..Default::default()};
-        match crate::search_web::Browser::new_filtered(self.hwnd,&url,&self.st.settings.web){
-            Ok(mut browser)=>{if let Some(w)=self.browser_window.as_ref(){if let Err(e)=browser.reparent(w.hwnd){self.st.search.web_error=e;return;}}self.search_web=Some(browser);},
-            Err(e)=>{self.st.search.web_error=e;self.st.search.navigation.loading=false;self.st.search.navigation.progress=0.0;}
+        if let Some(w)=self.browser_window.as_ref(){
+            let dev=self.st.settings.web.last_device.clone();
+            match crate::search_web::Browser::new_with_device(w.hwnd,&url,&self.st.settings.web,Some(dev)){
+                Ok(browser)=>{self.search_web=Some(browser);},
+                Err(e)=>{self.st.search.web_error=e;self.st.search.navigation.loading=false;self.st.search.navigation.progress=0.0;}
+            }
         }
         if let Some(w)=self.browser_window.as_mut(){w.mark_dirty();}self.request_frame();
     }
+    fn minimize_browser(&mut self) {
+        if self.browser_window.is_none() || self.browser_minimized { return; }
+        if let Some(w)=self.browser_window.as_mut(){w.minimize();}
+        let favicon = self.search_web.as_ref().and_then(|b| b.favicon());
+        let name = if !self.st.search.navigation.title.trim().is_empty() {
+            self.st.search.navigation.title.clone()
+        } else {
+            lumo_core::web_apps::host_of(&self.st.search.navigation.url)
+        };
+        if let Some(b) = self.search_web.as_mut() { b.hide(); if !self.st.settings.web.alerts{let _ = b.pause();} }
+        self.st.search.web_visible = false;
+        self.browser_minimized = true;
+        let slot = self.web_apps.values().filter(|r| r.quickball.is_some()).count();
+        match crate::quickball::QuickballWindow::new(
+            name,
+            favicon,
+            self.st.accent,
+            self.st.settings.web.quickball_side,
+            self.st.settings.web.quickball_y,
+            slot,
+            self.st.power.saver,
+        ) {
+            Ok(qb) => self.browser_quickball = Some(qb),
+            Err(e) => pwarn!("browser quickball: {e}"),
+        }
+        self.request_frame();
+    }
+    fn restore_browser(&mut self) {
+        self.browser_quickball = None;
+        self.browser_minimized = false;
+        if let Some(w) = self.browser_window.as_mut() { w.show(); }
+        if let Some(b) = self.search_web.as_ref() { let _ = b.resume(); }
+        self.request_frame();
+    }
+    fn install_web_app_from_browser(&mut self, name: String) {
+        let url = self.st.search.navigation.url.clone();
+        if !lumo_core::web::valid_url(&url) { return; }
+        let id = lumo_core::web_apps::make_id(&url);
+        let mut icon_file = None;
+        if let Some(png) = self.search_web.as_ref().and_then(|b| b.favicon_png()) {
+            let dir = crate::paths::web_apps_icons_dir();
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let file = format!("{id}.png");
+                if std::fs::write(dir.join(&file), &png).is_ok() {
+                    icon_file = Some(file);
+                }
+            }
+        }
+        let (w, h) = self.browser_window.as_ref().map_or((480, 700), |win| {
+            let g = win.window_geometry();
+            (g.0, g.1)
+        });
+        let device = self.st.settings.web.last_device.clone();
+        let aot = self.st.settings.web.always_on_top;
+        match lumo_core::web_apps::install(
+            &mut self.st.store.web_apps,
+            &mut self.st.store.search_pins,
+            &name,
+            &url,
+            icon_file,
+            w,
+            h,
+            device,
+            aot,
+        ) {
+            Ok(app) => {
+                self.st.search.icons.remove(&app.entry_id());
+                self.st.save();
+                crate::search::refresh(&mut self.st);
+            }
+            Err(e) => pwarn!("install web app: {e}"),
+        }
+    }
+    fn uninstall_web_app(&mut self, id: &str) {
+        self.close_web_app(id);
+        if let Some(removed) = lumo_core::web_apps::uninstall(&mut self.st.store.web_apps, &mut self.st.store.search_pins, id) {
+            if let Some(ref file) = removed.icon_file {
+                let _ = std::fs::remove_file(crate::paths::web_apps_icons_dir().join(file));
+            }
+            self.st.search.icons.remove(&removed.entry_id());
+            self.st.save();
+            crate::search::refresh(&mut self.st);
+        }
+    }
+    fn open_web_app(&mut self, id: &str) {
+        if self.locked || self.display_off { return; }
+        self.close_search();
+        if self.web_apps.contains_key(id) {
+            self.restore_web_app(id);
+            return;
+        }
+        let Some(wa) = self.st.store.web_apps.iter().find(|w| w.id == id).cloned() else { return; };
+        let window = match crate::browser_window::BrowserWindow::new_web(
+            self.hwnd,
+            crate::browser_window::WebWindowKind::WebApp(wa.id.clone()),
+            &wa.name,
+            wa.window_width,
+            wa.window_height,
+            wa.window_x.zip(wa.window_y),
+            wa.always_on_top,
+        ) {
+            Ok(w) => w,
+            Err(e) => { pwarn!("web app window: {e}"); return; }
+        };
+        let hwnd = window.hwnd;
+        let (browser, error) = if self.st.power.saver {
+            (None, "Web app is paused in battery saver.".into())
+        } else {
+            match crate::search_web::Browser::new_web_app(hwnd, &wa.url, &wa.url, &self.st.settings.web, Some(wa.device.clone())) {
+                Ok(b) => (Some(b), String::new()),
+                Err(e) => (None, e),
+            }
+        };
+        let rt = WebAppRuntime {
+            window,
+            browser,
+            quickball: None,
+            minimized: false,
+            resting: false,
+            nav: crate::search_web::Navigation { url: wa.url.clone(), loading: error.is_empty(), progress: if error.is_empty() { 0.08 } else { 0.0 }, ..Default::default() },
+            ready: false,
+            visible: false,
+            error,
+        };
+        self.web_apps.insert(wa.id, rt);
+        self.request_frame();
+    }
+    fn minimize_web_app(&mut self, id: &str) {
+        let slot = usize::from(self.browser_quickball.is_some())
+            + self.web_apps.values().filter(|r| r.quickball.is_some()).count();
+        let Some(wa) = self.st.store.web_apps.iter().find(|w| w.id == id).cloned() else { return; };
+        let Some(rt) = self.web_apps.get_mut(id) else { return; };
+        if rt.minimized { return; }
+        rt.window.minimize();
+        let favicon = rt.browser.as_ref().and_then(|b| b.favicon()).or_else(|| {
+            let file = wa.icon_file.as_ref()?;
+            let bytes = std::fs::read(crate::paths::web_apps_icons_dir().join(file)).ok()?;
+            crate::services::imaging::decode_site_icon(&bytes).ok()
+        });
+        if let Some(b) = rt.browser.as_mut() { b.hide(); if !self.st.settings.web.alerts{let _ = b.pause();} }
+        rt.visible = false;
+        rt.minimized = true;
+        match crate::quickball::QuickballWindow::new(wa.name, favicon, self.st.accent, wa.quickball_side, wa.quickball_y, slot, self.st.power.saver) {
+            Ok(qb) => rt.quickball = Some(qb),
+            Err(e) => pwarn!("web app quickball: {e}"),
+        }
+        self.request_frame();
+    }
+    fn restore_web_app(&mut self, id: &str) {
+        if let Some(rt) = self.web_apps.get_mut(id) {
+            rt.quickball = None;
+            rt.minimized = false;
+            rt.window.show();
+            if let Some(b) = rt.browser.as_ref() { let _ = b.resume(); }
+        }
+        self.request_frame();
+    }
+    fn close_web_app(&mut self, id: &str) {
+        self.web_apps.remove(id);
+    }
+    fn sync_web_apps(&mut self) {
+        let away = self.locked || self.display_off || self.widgets_open || self.st.power.saver;
+        let ids: Vec<String> = self.web_apps.keys().cloned().collect();
+        for id in ids {
+            let Some(wa) = self.st.store.web_apps.iter().find(|w| w.id == id).cloned() else {
+                self.web_apps.remove(&id);
+                continue;
+            };
+            if let Some(rt)=self.web_apps.get(&id){
+                let iconic=unsafe{IsIconic(rt.window.hwnd)}.as_bool();
+                if iconic && !rt.minimized{self.minimize_web_app(&id);}
+            }
+            let Some(rt) = self.web_apps.get_mut(&id) else { continue; };
+            if let Some(b)=rt.browser.as_ref(){
+                let n=b.alert_state(self.st.settings.web.alerts,rt.minimized);
+                if let Some(q)=rt.quickball.as_mut(){q.badge(n,self.st.settings.web.badge);}
+            }
+            if rt.minimized {
+                if let (Some(qb), Some(b)) = (rt.quickball.as_mut(), rt.browser.as_ref()) {
+                    if let Some(img) = b.favicon() { qb.set_favicon(Some(img)); }
+                }
+                continue;
+            }
+            if rt.browser.as_ref().is_some_and(|b| b.discarded()) { rt.browser = None; rt.ready = false; }
+            let hidden = away || unsafe { IsIconic(rt.window.hwnd) }.as_bool();
+            if hidden {
+                rt.window.hide();
+                if !rt.resting {
+                    rt.resting = true;
+                    if rt.browser.as_mut().is_some_and(|b| !b.pause()) { rt.browser = None; }
+                }
+                rt.visible = false;
+                continue;
+            }
+            if rt.resting {
+                rt.resting = false;
+                if let Some(b) = rt.browser.as_ref() { let _ = b.resume(); }
+                else {
+                    match crate::search_web::Browser::new_web_app(rt.window.hwnd, &wa.url, &wa.url, &self.st.settings.web, Some(wa.device.clone())) {
+                        Ok(b) => { rt.browser = Some(b); rt.error.clear(); }
+                        Err(e) => rt.error = e,
+                    }
+                }
+                rt.window.show();
+            }
+            let mut cleared_legacy_denies = false;
+            if let Some(b) = rt.browser.as_mut() {
+                let (ready, error) = b.status();
+                rt.ready = ready;
+                rt.error = error;
+                if ready && self.st.settings.web.reset_legacy_notification_denies {
+                    b.reset_denied_notifications();
+                    cleared_legacy_denies = true;
+                }
+                let nav = b.navigation();
+                let updated = rt.nav != nav;
+                rt.nav = nav;
+                let (bounds, scale) = rt.window.page_bounds();
+                let visible = ready && rt.error.is_empty();
+                rt.window.set_theme_color(b.theme_color());
+                if let Some(url) = b.take_external_link() {
+                    rt.window.set_external_link(Some(url));
+                }
+                let overlays = rt.window.overlay_rects_px(self.st.settings.web.custom_devices.len());
+                b.clip_radius(crate::web_chrome::VIEW_RADIUS);
+                b.cover_top(0);
+                b.overlays(overlays);
+                let changed = rt.visible != visible;
+                rt.visible = visible;
+                b.place_scaled(bounds, visible, scale);
+                if changed || updated { rt.window.mark_dirty(); }
+            }
+            if cleared_legacy_denies {
+                self.st.settings.web.reset_legacy_notification_denies = false;
+                self.st.cmd(Command::SaveSettings);
+            }
+        }
+    }
+    fn draw_web_apps(&mut self, deferred: &mut Vec<Deferred>) {
+        let mut actions: Vec<(String, crate::web_chrome::ChromeAction)> = Vec::new();
+        let ids: Vec<String> = self.web_apps.keys().cloned().collect();
+        let custom_count = self.st.settings.web.custom_devices.len();
+        for id in ids {
+            let Some(wa) = self.st.store.web_apps.iter().find(|w| w.id == id).cloned() else { continue; };
+            let Some(rt) = self.web_apps.get_mut(&id) else { continue; };
+            if rt.minimized || rt.resting { continue; }
+            if let Some(origin) = rt.browser.as_ref().and_then(|b| b.take_permission_prompt()) {
+                deferred.push(Deferred::NotificationPermission { web_app_id: Some(id.clone()), origin });
+            }
+            let fav = rt.browser.as_ref().and_then(|b| b.favicon());
+            let zoom = rt.browser.as_ref().map_or(1.0, |b| b.zoom());
+            if rt.nav.loading && !self.st.power.saver { rt.window.mark_dirty(); }
+            let overlays_before = rt.window.overlay_rects_px(custom_count);
+            match rt.window.draw_chrome(&mut self.st, &rt.nav, fav.as_ref(), &wa.device, Some(&id), Some(wa.name.as_str()), Some(wa.url.as_str()), zoom, rt.visible, &rt.error, false) {
+                Ok((repaint, act)) => {
+                    let overlays_after = rt.window.overlay_rects_px(custom_count);
+                    if overlays_after != overlays_before {
+                        let (bounds, scale) = rt.window.page_bounds();
+                        if let Some(b) = rt.browser.as_mut() {
+                            b.overlays(overlays_after);
+                            b.place_scaled(bounds, rt.visible, scale);
+                        }
+                    }
+                    if repaint { self.request_frame(); }
+                    if act != crate::web_chrome::ChromeAction::None {
+                        actions.push((id, act));
+                    }
+                }
+                Err(e) => pwarn!("web app draw: {e}"),
+            }
+        }
+        for (id, act) in actions {
+            use crate::web_chrome::{ChromeAction, ExternalLinkTarget};
+            match act {
+                ChromeAction::PromptOpenCurrentExternal => {
+                    if let Some(rt) = self.web_apps.get_mut(&id) {
+                        let url = rt.nav.url.clone();
+                        rt.window.set_external_link(Some(url));
+                        let overlays = rt.window.overlay_rects_px(custom_count);
+                        let (bounds, scale) = rt.window.page_bounds();
+                        if let Some(b) = rt.browser.as_mut() {
+                            b.overlays(overlays);
+                            b.place_scaled(bounds, rt.visible, scale);
+                        }
+                    }
+                    self.request_frame();
+                }
+                ChromeAction::ExternalLinkChoice { url, target } => {
+                    if let Some(rt) = self.web_apps.get_mut(&id) {
+                        rt.window.set_external_link(None);
+                        let overlays = rt.window.overlay_rects_px(custom_count);
+                        let (bounds, scale) = rt.window.page_bounds();
+                        if let Some(b) = rt.browser.as_mut() {
+                            b.overlays(overlays);
+                            b.place_scaled(bounds, rt.visible, scale);
+                        }
+                    }
+                    match target {
+                        ExternalLinkTarget::LumoBrowser => self.open_browser_at(&url),
+                        ExternalLinkTarget::DefaultBrowser => shell::open(&url),
+                        ExternalLinkTarget::InApp => {
+                            if let Some(b) = self.web_apps.get(&id).and_then(|r| r.browser.as_ref()) {
+                                b.navigate_external_in_app(&url);
+                            }
+                        }
+                        ExternalLinkTarget::Cancel => {}
+                    }
+                    self.request_frame();
+                }
+                ChromeAction::Back => { if let Some(b) = self.web_apps.get(&id).and_then(|r| r.browser.as_ref()) { b.action(crate::search_web::Action::Back); } }
+                ChromeAction::Forward => { if let Some(b) = self.web_apps.get(&id).and_then(|r| r.browser.as_ref()) { b.action(crate::search_web::Action::Forward); } }
+                ChromeAction::Reload => { if let Some(b) = self.web_apps.get(&id).and_then(|r| r.browser.as_ref()) { b.action(crate::search_web::Action::Reload); } }
+                ChromeAction::Stop => { if let Some(b) = self.web_apps.get(&id).and_then(|r| r.browser.as_ref()) { b.action(crate::search_web::Action::Stop); } }
+                ChromeAction::ToggleDeviceMenu => {
+                    if let Some(rt) = self.web_apps.get_mut(&id) {
+                        if let Some(b) = rt.browser.as_ref() { b.overlays(rt.window.overlay_rects_px(self.st.settings.web.custom_devices.len())); }
+                        rt.window.mark_dirty();
+                    }
+                    self.request_frame();
+                }
+                ChromeAction::SelectDevice(dev) => {
+                    if let Some(wa) = self.st.store.web_apps.iter_mut().find(|w| w.id == id) { wa.device = dev.clone(); self.st.save(); }
+                    if let Some(rt) = self.web_apps.get_mut(&id) {
+                        if let Some(b) = rt.browser.as_ref() { b.apply_device(&dev, true); b.overlays(vec![]); }
+                        rt.window.mark_dirty();
+                    }
+                    self.request_frame();
+                }
+                ChromeAction::SaveCustomDevice(dev) => {
+                    lumo_core::web_apps::save_custom_device(&mut self.st.settings.web.custom_devices, dev.clone());
+                    self.st.cmd(Command::SaveSettings);
+                    if let Some(wa) = self.st.store.web_apps.iter_mut().find(|w| w.id == id) { wa.device = dev.clone(); self.st.save(); }
+                    if let Some(rt) = self.web_apps.get_mut(&id) {
+                        if let Some(b) = rt.browser.as_ref() { b.apply_device(&dev, true); b.overlays(vec![]); }
+                        rt.window.mark_dirty();
+                    }
+                    self.request_frame();
+                }
+                ChromeAction::DeleteCustomDevice(name) => {
+                    self.st.settings.web.custom_devices.retain(|d| !d.name.eq_ignore_ascii_case(&name));
+                    self.st.cmd(Command::SaveSettings);
+                    if let Some(rt) = self.web_apps.get_mut(&id) { rt.window.mark_dirty(); }
+                    self.request_frame();
+                }
+                ChromeAction::TogglePin => {
+                    if let Some(rt) = self.web_apps.get_mut(&id) {
+                        let next = !rt.window.always_on_top;
+                        rt.window.set_always_on_top(next);
+                        if let Some(wa) = self.st.store.web_apps.iter_mut().find(|w| w.id == id) { wa.always_on_top = next; self.st.save(); }
+                    }
+                    self.request_frame();
+                }
+                ChromeAction::MinimizeToQuickball => self.minimize_web_app(&id),
+                ChromeAction::OpenExternal => {
+                    if let Some(url) = self.web_apps.get(&id).map(|r| r.nav.url.clone()) { shell::open(&url); }
+                }
+                ChromeAction::Notifications => {
+                    if !self.st.settings.web.alerts {
+                        self.open_settings();
+                        if let Some(w) = self.settings_window.as_mut() { w.show_section("browser"); }
+                    } else if let Some(b) = self.web_apps.get(&id).and_then(|r| r.browser.as_ref()) {
+                        b.ask_notifications();
+                        if let Some(origin) = b.take_permission_prompt() {
+                            deferred.push(Deferred::NotificationPermission { web_app_id: Some(id.clone()), origin });
+                        }
+                    }
+                }
+                ChromeAction::Close => self.close_web_app(&id),
+                ChromeAction::UninstallWebApp(wid) => self.uninstall_web_app(&wid),
+                _ => {}
+            }
+        }
+        if !self.st.cmds.is_empty() { self.run_commands(deferred); }
+    }
     fn draw_browser_window(&mut self,deferred:&mut Vec<Deferred>){
-        if !self.st.search.detached || self.browser_resting{return;}
-        if let Some(window)=self.browser_window.as_mut(){match window.draw(&mut self.st){Ok(true)=>self.request_frame(),Err(e)=>pwarn!("mini browser draw: {e}"),_=>{}}}
+        if !self.st.search.detached || self.browser_minimized || self.browser_resting{return;}
+        let is_home = crate::browser_home::is_home(&self.st);
+        let nav = self.st.search.navigation.clone();
+        let fav = self.search_web.as_ref().and_then(|b| b.favicon());
+        let dev = self.st.settings.web.last_device.clone();
+        let installed_id = lumo_core::web_apps::find_by_url(&self.st.store.web_apps, &nav.url).map(|w| w.id.clone());
+        let web_err = self.st.search.web_error.clone();
+        let web_vis = self.st.search.web_visible;
+        if let Some(origin) = self.search_web.as_ref().and_then(|b| b.take_permission_prompt()) {
+            deferred.push(Deferred::NotificationPermission { web_app_id: None, origin });
+        }
+        let custom_count = self.st.settings.web.custom_devices.len();
+        let zoom = self.search_web.as_ref().map_or(1.0, |b| b.zoom());
+        let action = if let Some(window)=self.browser_window.as_mut(){
+            if nav.loading && !self.st.power.saver { window.mark_dirty(); }
+            let (bounds_before, scale_before) = window.page_bounds();
+            let overlays_before = window.overlay_rects_px(custom_count);
+            match window.draw_chrome(&mut self.st, &nav, fav.as_ref(), &dev, installed_id.as_deref(), None, None, zoom, web_vis, &web_err, is_home){
+                Ok((repaint, act)) => {
+                    let (bounds_after, scale_after) = window.page_bounds();
+                    let overlays_after = window.overlay_rects_px(custom_count);
+                    if overlays_after != overlays_before || bounds_after != bounds_before || scale_after != scale_before {
+                        if let Some(b) = self.search_web.as_mut() {
+                            b.overlays(overlays_after);
+                            b.place_scaled(bounds_after, web_vis, scale_after);
+                        }
+                    }
+                    if repaint { self.request_frame(); }
+                    act
+                }
+                Err(e) => { pwarn!("browser draw: {e}"); crate::web_chrome::ChromeAction::None }
+            }
+        } else { crate::web_chrome::ChromeAction::None };
+        use crate::web_chrome::ChromeAction;
+        match action {
+            ChromeAction::Back => self.search_web_action(crate::search_web::Action::Back),
+            ChromeAction::Forward => self.search_web_action(crate::search_web::Action::Forward),
+            ChromeAction::Reload => self.search_web_action(crate::search_web::Action::Reload),
+            ChromeAction::Stop => self.search_web_action(crate::search_web::Action::Stop),
+            ChromeAction::Navigate(url) => self.navigate_browser(url),
+            ChromeAction::ToggleDeviceMenu => {
+                if let (Some(w), Some(b)) = (self.browser_window.as_ref(), self.search_web.as_ref()) {
+                    b.overlays(w.overlay_rects_px(self.st.settings.web.custom_devices.len()));
+                }
+                self.request_frame();
+            }
+            ChromeAction::SelectDevice(dev) => {
+                self.st.settings.web.last_device = dev.clone();
+                self.st.cmd(Command::SaveSettings);
+                if let Some(b) = self.search_web.as_ref() { b.apply_device(&dev, true); b.overlays(vec![]); }
+                if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); }
+                self.request_frame();
+            }
+            ChromeAction::SaveCustomDevice(dev) => {
+                lumo_core::web_apps::save_custom_device(&mut self.st.settings.web.custom_devices, dev.clone());
+                self.st.settings.web.last_device = dev.clone();
+                self.st.cmd(Command::SaveSettings);
+                if let Some(b) = self.search_web.as_ref() { b.apply_device(&dev, true); b.overlays(vec![]); }
+                if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); }
+                self.request_frame();
+            }
+            ChromeAction::DeleteCustomDevice(name) => {
+                self.st.settings.web.custom_devices.retain(|d| !d.name.eq_ignore_ascii_case(&name));
+                self.st.cmd(Command::SaveSettings);
+                if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); }
+                self.request_frame();
+            }
+            ChromeAction::TogglePin => {
+                if let Some(w) = self.browser_window.as_mut() {
+                    let next = !w.always_on_top;
+                    w.set_always_on_top(next);
+                    self.st.settings.web.always_on_top = next;
+                    self.st.cmd(Command::SaveSettings);
+                }
+                self.request_frame();
+            }
+            ChromeAction::MinimizeToQuickball => self.minimize_browser(),
+            ChromeAction::OpenExternal => { if !is_home { shell::open(&nav.url); } }
+            ChromeAction::Close => self.close_search_web(),
+            ChromeAction::InstallWebApp { name } => self.install_web_app_from_browser(name),
+            ChromeAction::UninstallWebApp(id) => self.uninstall_web_app(&id),
+            ChromeAction::FocusAddress => {
+                let len = self.st.search.navigation.url.chars().count();
+                if let Some(w) = self.browser_window.as_mut() {
+                    w.chrome.address = if is_home { String::new() } else { self.st.search.navigation.url.clone() };
+                    w.focus_address(if is_home { 0 } else { len });
+                }
+                self.request_frame();
+            }
+            ChromeAction::BlurAddress => {
+                if let Some(w) = self.browser_window.as_mut() { w.blur_address(); }
+            }
+            ChromeAction::Notifications=>{
+                if !self.st.settings.web.alerts{
+                    self.open_settings();
+                    if let Some(w)=self.settings_window.as_mut(){w.show_section("browser");}
+                }else if let Some(b)=self.search_web.as_ref(){
+                    b.ask_notifications();
+                    if let Some(origin) = b.take_permission_prompt() {
+                        deferred.push(Deferred::NotificationPermission { web_app_id: None, origin });
+                    }
+                }
+            }
+            ChromeAction::Home => self.open_browser_home(true),
+            ChromeAction::ToggleSidebar => {
+                if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); }
+                self.request_frame();
+            }
+            ChromeAction::TogglePinSite => {
+                if !is_home && lumo_core::web::valid_url(&nav.url) {
+                    if let Some(pos) = self.st.store.pinned_sites.iter().position(|s| lumo_core::web_apps::same_site(&s.url, &nav.url)) {
+                        self.st.store.pinned_sites.remove(pos);
+                        self.st.save();
+                    } else {
+                        let title = if !nav.title.trim().is_empty() {
+                            nav.title.trim().chars().take(64).collect()
+                        } else {
+                            lumo_core::web_apps::host_of(&nav.url)
+                        };
+                        if lumo_core::pinned_sites::save(&mut self.st.store.pinned_sites, None, &title, &nav.url).is_ok() {
+                            self.st.save();
+                        }
+                    }
+                    if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); }
+                    self.request_frame();
+                }
+            }
+            ChromeAction::CopyLink => {
+                if !is_home && !nav.url.is_empty() {
+                    self.st.cmd(Command::CopyText(nav.url.clone()));
+                }
+            }
+            ChromeAction::Zoom(z) => {
+                if let Some(b) = self.search_web.as_ref() { b.set_zoom(z); }
+                if let Some(w) = self.browser_window.as_mut() { w.mark_dirty(); }
+                self.request_frame();
+            }
+            ChromeAction::OpenBrowserSettings => {
+                self.open_settings();
+                if let Some(w) = self.settings_window.as_mut() { w.show_section("browser"); }
+            }
+            ChromeAction::PromptOpenCurrentExternal|ChromeAction::ExternalLinkChoice{..}|ChromeAction::None|ChromeAction::RestoreSize => {}
+        }
         if !self.st.cmds.is_empty(){self.run_commands(deferred);if let Some(w)=self.browser_window.as_mut(){w.mark_dirty();}self.request_frame();}
     }
+    pub fn handle_quickball_msg(
+        &mut self,
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+        menu_req: &mut Option<Deferred>,
+    ) -> Option<LRESULT> {
+        if self.browser_quickball.as_ref().is_some_and(|q| q.hwnd == hwnd) {
+            let res = self.browser_quickball.as_mut()?.message(msg, wp, lp);
+            let pending = self.browser_quickball.as_mut().map(|q| std::mem::take(&mut q.pending)).unwrap_or_default();
+            for act in pending {
+                match act {
+                    crate::quickball::QuickballAction::Restore => self.restore_browser(),
+                    crate::quickball::QuickballAction::Close => self.close_search_web(),
+                    crate::quickball::QuickballAction::Moved { side, y_norm } => {
+                        self.st.settings.web.quickball_side = side;
+                        self.st.settings.web.quickball_y = y_norm;
+                        self.st.cmd(Command::SaveSettings);
+                    }
+                    crate::quickball::QuickballAction::ContextMenu(point) => {
+                        *menu_req = Some(Deferred::QuickballMenu { web_app_id: None, point });
+                    }
+                }
+            }
+            return res;
+        }
+        let wa_id = self.web_apps.iter().find_map(|(id, rt)| rt.quickball.as_ref().is_some_and(|q| q.hwnd == hwnd).then(|| id.clone()))?;
+        let res = self.web_apps.get_mut(&wa_id)?.quickball.as_mut()?.message(msg, wp, lp);
+        let pending = self.web_apps.get_mut(&wa_id).and_then(|rt| rt.quickball.as_mut()).map(|q| std::mem::take(&mut q.pending)).unwrap_or_default();
+        for act in pending {
+            match act {
+                crate::quickball::QuickballAction::Restore => self.restore_web_app(&wa_id),
+                crate::quickball::QuickballAction::Close => self.close_web_app(&wa_id),
+                crate::quickball::QuickballAction::Moved { side, y_norm } => {
+                    if let Some(wa) = self.st.store.web_apps.iter_mut().find(|w| w.id == wa_id) {
+                        wa.quickball_side = side;
+                        wa.quickball_y = y_norm;
+                        self.st.save();
+                    }
+                }
+                crate::quickball::QuickballAction::ContextMenu(point) => {
+                    *menu_req = Some(Deferred::QuickballMenu { web_app_id: Some(wa_id.clone()), point });
+                }
+            }
+        }
+        res
+    }
     pub fn handle_browser_window(&mut self,hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->Option<LRESULT>{
-        if !self.browser_window.as_ref().is_some_and(|w|w.hwnd==hwnd){return None;}
-        if msg==WM_KEYDOWN && wp.0==VK_TAB.0 as usize{if self.complete_address_suggestion(){return Some(LRESULT(0));}if let Some(browser)=self.search_web.as_ref(){browser.focus();}return Some(LRESULT(0));}
-        let result=self.browser_window.as_mut()?.message(&mut self.st,msg,wp,lp);
-        if matches!(msg,WM_MOVE|WM_EXITSIZEMOVE|WM_DPICHANGED){if let Some(browser)=self.search_web.as_ref(){browser.parent_moved();}}
-        if result.is_some(){self.request_frame();}
+        // Route WebView notifications for the floating Browser window.
+        if self.browser_window.as_ref().is_some_and(|w|w.hwnd==hwnd) {
+            match msg {
+                crate::search_web::CHANGED => { self.sync_search_web(); self.request_frame(); return Some(LRESULT(0)); }
+                crate::search_web::CLOSE => { self.close_search_web(); self.request_frame(); return Some(LRESULT(0)); }
+                crate::search_web::ACTION => {
+                    if let Some(action) = crate::search_web::Action::from_message(wp.0) {
+                        self.search_web_action(action);
+                    }
+                    return Some(LRESULT(0));
+                }
+                crate::search_web::PAGE_FOCUS => {
+                    if let Some(w) = self.browser_window.as_mut() { w.blur_address(); }
+                    self.request_frame();
+                    return Some(LRESULT(0));
+                }
+                _ => {}
+            }
+            let result=self.browser_window.as_mut()?.message(&mut self.st,msg,wp,lp);
+            if msg==WM_EXITSIZEMOVE {
+                if let Some(w)=self.browser_window.as_ref(){
+                    let (width,height,x,y)=w.window_geometry();
+                    self.st.settings.search.mini_width=width;
+                    self.st.settings.search.mini_height=height;
+                    self.st.settings.web.window_x=Some(x);
+                    self.st.settings.web.window_y=Some(y);
+                    self.st.cmd(Command::SaveSettings);
+                }
+            }
+            if matches!(msg,WM_MOVE|WM_EXITSIZEMOVE|WM_DPICHANGED){if let Some(browser)=self.search_web.as_ref(){browser.parent_moved();}}
+            if result.is_some(){self.request_frame();}
+            return result;
+        }
+        // Route messages for standalone Web App windows.
+        let wa_id = self.web_apps.iter().find_map(|(id, rt)| (rt.window.hwnd == hwnd).then(|| id.clone()))?;
+        match msg {
+            crate::search_web::CHANGED => { self.sync_web_apps(); self.request_frame(); return Some(LRESULT(0)); }
+            crate::search_web::CLOSE => { self.close_web_app(&wa_id); self.request_frame(); return Some(LRESULT(0)); }
+            crate::search_web::ACTION => {
+                if let Some(action) = crate::search_web::Action::from_message(wp.0) {
+                    if let Some(b) = self.web_apps.get(&wa_id).and_then(|r| r.browser.as_ref()) { b.action(action); }
+                }
+                return Some(LRESULT(0));
+            }
+            crate::search_web::PAGE_FOCUS => {
+                if let Some(rt) = self.web_apps.get_mut(&wa_id) { rt.window.chrome.close_overlays(); rt.window.mark_dirty(); }
+                self.request_frame();
+                return Some(LRESULT(0));
+            }
+            _ => {}
+        }
+        let result = self.web_apps.get_mut(&wa_id)?.window.message(&mut self.st, msg, wp, lp);
+        if msg == WM_EXITSIZEMOVE {
+            if let Some(rt) = self.web_apps.get(&wa_id) {
+                let (width, height, x, y) = rt.window.window_geometry();
+                if let Some(wa) = self.st.store.web_apps.iter_mut().find(|w| w.id == wa_id) {
+                    wa.window_width = width;
+                    wa.window_height = height;
+                    wa.window_x = Some(x);
+                    wa.window_y = Some(y);
+                    self.st.save();
+                }
+            }
+        }
+        if matches!(msg, WM_MOVE | WM_EXITSIZEMOVE | WM_DPICHANGED) {
+            if let Some(b) = self.web_apps.get(&wa_id).and_then(|r| r.browser.as_ref()) { b.parent_moved(); }
+        }
+        if result.is_some() { self.request_frame(); }
         result
     }
     fn open_settings(&mut self) {
@@ -4339,9 +4956,6 @@ impl App {
 
     pub fn handle_settings(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         if !self.settings_window.as_ref().is_some_and(|w| w.hwnd == hwnd) { return None; }
-        if msg==WM_KEYDOWN && wp.0==VK_ESCAPE.0 as usize && self.st.ai.model_menu && self.st.ai.model_settings {
-            self.st.ai.dismiss_popup();if let Some(w)=self.settings_window.as_mut(){w.dismiss_model_picker();}return Some(LRESULT(0));
-        }
         if msg == WM_CLOSE {
             self.settings_window = None;
             self.st.cmd(Command::SaveSettings);
@@ -4372,10 +4986,13 @@ impl App {
     fn apply_page(&mut self, p: PageKind, remember: bool) {
         if self.st.search.view.is_some() {self.st.search.active=false;self.st.search.cancel();self.park_search_web();self.park_search_view();self.blur_text();self.layout_surface();}
         let p = if p == PageKind::Ai && !self.st.ai_on() { PageKind::Media } else { p };
-        if p==PageKind::Ai && self.st.ai.sites.selected.is_none(){crate::ai::ensure(&mut self.st);}
+        if p == PageKind::Ai && self.st.ai.sites.selected.is_none() {
+            let site = crate::ai_sites::Site::from_key(&self.st.settings.ai.last_site);
+            self.st.ai.sites.selected = Some(site);
+            self.st.ai.sites.url = site.url().into();
+        }
         if p != self.st.page {
             self.st.ai.close_popovers();
-            self.ai_resize_hold=None;
             if p!=PageKind::Ai {self.ai_reply_peek=false;}
             self.st.page = p;
             // Settings is never where the island opens next time.
@@ -4400,7 +5017,7 @@ impl App {
     fn run_commands(&mut self, deferred: &mut Vec<Deferred>) {
         let cmds = std::mem::take(&mut self.st.cmds);
         for c in cmds {
-            if !self.st.ai_on() && matches!(c, Command::Ai(_) | Command::SelectAiSite(_) | Command::OpenAiWindow | Command::ReturnAiToIsland | Command::CloseAi | Command::ToggleAiKeepOpen | Command::ToggleAiResume | Command::AiHeight(_)) { continue; }
+            if !self.st.ai_on() && matches!(c, Command::SelectAiSite(_) | Command::OpenAiWindow | Command::ReturnAiToIsland | Command::CloseAi | Command::ToggleAiKeepOpen | Command::ToggleAiMobile | Command::ReloadAi) { continue; }
             match c {
                 Command::OpenSearch => self.open_search(),
                 Command::ExecuteSearch(target) => self.execute_search(target),
@@ -4416,7 +5033,6 @@ impl App {
                 Command::SearchWeb(action)=>self.search_web_action(action),
                 Command::NavigateSearchWeb(url)=>self.navigate_browser(url),
                 Command::RefreshSearchApps => {if let Some(p)=self.st.search.icon_pending.take(){p.cancel.store(true,std::sync::atomic::Ordering::Relaxed);}self.st.search.icons.clear();self.start_search_catalog(true);if let Some(p)=self.st.search.integrations_pending.take(){p.cancel.store(true,std::sync::atomic::Ordering::Relaxed);}self.start_search_integrations();},
-                Command::AiHeight(height) => {let dragging=self.input.pressed_id==Some(wid("ai.resize-grip"));self.resize_ai_chat(height,dragging);},
                 Command::OpenAiWindow => self.open_ai_window(),
                 Command::ReturnAiToIsland=>self.return_ai_host(),
                 Command::CloseAi=>self.close_ai_host(),
@@ -4424,14 +5040,22 @@ impl App {
                     let key="browser";
                     self.open_settings();if let Some(w)=self.settings_window.as_mut(){w.show_section(key);}
                 },
-                Command::PrepareAdBlocking=>{if !self.locked&&!self.display_off&&!self.st.power.saver{crate::web_blocking::ensure(&mut self.st,self.sink.clone());}},
                 Command::SelectAiSite(site)=>self.select_ai_site(site),
                 Command::ToggleAiKeepOpen=>{self.st.settings.ai.keep_open=!self.st.settings.ai.keep_open;self.collapse_due=false;unsafe{let _=KillTimer(self.hwnd,TIMER_COLLAPSE);}if !self.st.settings.ai.keep_open{let next=unsafe{GetForegroundWindow()};if let Some(hwnd)=self.ai_window.as_ref().map(|w|w.hwnd){self.handle_ai_window(hwnd,WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(next.0 as isize));}else{self.search_lost_activation(next);}}self.st.cmd(Command::SaveSettings);},
-                Command::ToggleAiResume=>{self.st.settings.ai.resume=!self.st.settings.ai.resume;if self.st.settings.ai.resume{self.st.ai.fresh_on_open=false;}self.st.cmd(Command::SaveSettings);},
-                Command::Ai(a) => {
-                    let owner=self.ai_window.as_ref().map(|w|w.hwnd).or_else(||self.settings_window.as_ref().map(|w|w.hwnd)).unwrap_or(self.hwnd);
-                    services::ai::run(&mut self.st,a,SendHwnd::new(owner),self.sink.clone());
-                }
+                Command::ToggleAiMobile=>{
+                    self.st.settings.ai.mobile=!self.st.settings.ai.mobile;
+                    let dev=if self.st.settings.ai.mobile{lumo_core::web_apps::DeviceConfig::iphone()}else{lumo_core::web_apps::DeviceConfig::desktop()};
+                    if let Some(web)=self.ai_web.as_ref(){web.apply_device(&dev,true);}
+                    if let Some(w)=self.ai_window.as_ref(){w.invalidate();}
+                    self.st.cmd(Command::SaveSettings);
+                    self.request_frame();
+                },
+                Command::ReloadAi=>{
+                    if let Some(web)=self.ai_web.as_ref(){web.action(crate::search_web::Action::Reload);}
+                    self.request_frame();
+                },
+                Command::TestEyes=>{self.eyes.test_break(clock::mono());self.request_frame();},
+                Command::EyeSettings=>{self.open_settings();if let Some(w)=self.settings_window.as_mut(){w.show_section("eyes");}},
                 Command::OpenSettings => {let ai=self.st.page==PageKind::Ai||self.st.ai.full_open;self.open_settings();if ai {if let Some(w)=self.settings_window.as_mut(){w.show_ai();}}},
                 Command::OpenUpdateSettings => { self.open_settings(); if let Some(window) = self.settings_window.as_mut() { window.show_about(); } },
                 Command::CheckUpdates => self.check_updates(),
@@ -5082,11 +5706,7 @@ mod tests {
         for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
             let now = 3000.0 + index as f64 * 300.0;
             clock::hold(Some(now));
-            let sample = crate::ai_window::sample_state_for_selftest();
-            app.st.ai = sample.ai;
-            app.st.ai.draft.clear();
-            app.st.ai.pending.clear();
-            app.st.settings.ai = sample.settings.ai;
+            app.st.ai = crate::ai::State::default();
             app.st.settings.set_addon("ai", true);
             app.st.settings.theme = theme;
             app.st.settings.open_on_hover = false;
@@ -5118,30 +5738,6 @@ mod tests {
             app.input.end_frame();
 
             app.set_page(PageKind::Ai);
-            app.st.ai.draft = "Continue this".into();
-            app.collapse();
-            app.open_island();
-            assert_eq!(app.st.page, PageKind::Ai, "unfinished prompt resumes");
-            app.st.ai.draft.clear();
-            app.island.snap(app.geom_for(&Mode::Expanded(PageKind::Ai)));
-            app.mode = Mode::Expanded(PageKind::Ai);
-            app.hovering = true;
-            let content = pages::content_area(app.island.body_rect_at(app.cx)).center();
-            let mut screen = POINT { x: (content.x * app.gfx.scale()) as i32, y: (content.y * app.gfx.scale()) as i32 };
-            unsafe { let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut screen); }
-            let wheel_lp = LPARAM(((screen.y as u16 as usize) << 16 | screen.x as u16 as usize) as isize);
-            app.handle_island(WM_MOUSEWHEEL, WPARAM(((-120i16) as u16 as usize) << 16), wheel_lp, &mut deferred);
-            app.frame(&mut deferred, None);
-            app.collapse();
-            app.open_island();
-            assert_eq!(app.st.page, PageKind::Ai, "scrolling keeps a conversation ready");
-
-            app.st.ai.busy = true;
-            app.collapse();
-            app.open_island();
-            assert_eq!(app.st.page, PageKind::Media, "waiting for AI yields to music");
-            app.st.ai.busy = false;
-            app.set_page(PageKind::Ai);
             app.collapse();
             app.st.settings.open_on_hover = true;
             app.on_timer(TIMER_HOVER);
@@ -5157,7 +5753,6 @@ mod tests {
             app.handle_island(WM_LBUTTONDOWN, WPARAM(0), lp, &mut deferred);
             assert!(app.expanded && app.st.page == PageKind::Focus, "explicit notice overrides music");
             app.handle_island(WM_LBUTTONUP, WPARAM(0), lp, &mut deferred);
-            app.st.ai.draft = "Keep this".into();
             app.set_page(PageKind::Ai);
             app.set_page(PageKind::Tasks);
             app.open_island();
@@ -6026,7 +6621,7 @@ mod tests {
         window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();
         let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
         let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();
-        app.settings_writable=false;app.st.settings.set_addon("ai",true);app.st.ai.loaded=true;app.st.power.saver=true;let mut deferred=vec![];
+        app.settings_writable=false;app.st.settings.set_addon("ai",true);app.st.power.saver=true;let mut deferred=vec![];
         let send=|app:&mut App,source,delta:i16,shift,p:Point,now:f64,deferred:&mut Vec<Deferred>|{
             clock::hold(Some(now));let mut point=POINT{x:(p.x*app.gfx.scale()).round()as i32,y:(p.y*app.gfx.scale()).round()as i32};
             unsafe{windows::Win32::Graphics::Gdi::ClientToScreen(hwnd,&mut point).unwrap();}
@@ -6071,7 +6666,7 @@ mod tests {
         window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();
         let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
         let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();
-        app.settings_writable=false;app.st.settings.set_addon("ai",true);app.st.ai.loaded=true;let mut deferred=vec![];
+        app.settings_writable=false;app.st.settings.set_addon("ai",true);let mut deferred=vec![];
         let wheel=|delta:i16|WPARAM(usize::from(delta as u16)<<16);
         for (i,delta) in [-120i16,120].into_iter().enumerate(){
             let now=10.0+i as f64*10.0;clock::hold(Some(now));
@@ -6100,128 +6695,8 @@ mod tests {
         clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
     }
 
-    #[test]#[ignore="requires a Windows desktop; routes fictional file drops without reading files"]
-    fn file_drags_attach_to_open_ai_hosts_and_ordinary_pages_keep_the_shelf(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        unsafe{OleInitialize(None).unwrap();}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;
-        let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);app.st.settings.ai.keep_open=true;app.st.page=PageKind::Media;app.st.ai.draft="Keep this draft".into();app.open_ai(true);app.st.cmds.clear();
-        app.on_event(AppEvent::DragHover{owner:SendHwnd::new(hwnd),on:true});
-        assert!(app.expanded&&app.st.page==PageKind::Ai&&app.st.drag_hover);assert_eq!(app.st.ai.draft,"Keep this draft");
-        let paths=vec![r"C:\fictional\Review.pdf".to_owned()];
-        app.on_event(AppEvent::FilesDropped{owner:SendHwnd::new(hwnd),paths:paths.clone()});
-        assert!(!app.st.drag_hover);assert_eq!(app.st.page,PageKind::Ai);assert!(app.st.store.shelf.items.is_empty());
-        assert!(app.st.cmds.iter().any(|c|matches!(c,Command::Ai(crate::ai::Action::AttachFiles(p))if p==&paths)));app.st.cmds.clear();
-        app.open_ai_window();let mini=app.ai_window.as_ref().unwrap().hwnd;app.st.cmds.clear();
-        app.on_event(AppEvent::DragHover{owner:SendHwnd::new(mini),on:true});assert!(app.st.drag_hover&&app.ai_window.is_some());
-        app.on_event(AppEvent::FilesDropped{owner:SendHwnd::new(mini),paths:paths.clone()});
-        assert!(app.st.cmds.iter().any(|c|matches!(c,Command::Ai(crate::ai::Action::AttachFiles(p))if p==&paths)));assert!(app.st.store.shelf.items.is_empty());app.st.cmds.clear();
-        app.on_event(AppEvent::DragHover{owner:SendHwnd::new(mini),on:true});
-        app.ai_window=None;app.st.ai.full_open=false;
-        app.on_event(AppEvent::DragHover{owner:SendHwnd::new(mini),on:false});assert!(!app.drag_hover&&!app.st.drag_hover);
-        app.on_event(AppEvent::FilesDropped{owner:SendHwnd::new(mini),paths});assert!(app.st.cmds.is_empty());
-        app.st.page=PageKind::Media;app.expanded=true;app.on_event(AppEvent::DragHover{owner:SendHwnd::new(hwnd),on:true});assert_eq!(app.st.page,PageKind::Shelf);
-        app.on_event(AppEvent::DragHover{owner:SendHwnd::new(hwnd),on:false});assert!(!app.st.drag_hover);
-        app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();OleUninitialize();}
-    }
-    #[test]#[ignore="requires a Windows desktop; uses an offline AI fixture"]
-    fn ai_workspace_preserves_handoffs_resume_pin_and_pauses_while_away(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
-        let home=std::env::var_os("LUMO_HOME");std::env::set_var("LUMO_HOME",std::env::current_dir().unwrap().join(".tools/ai-workspace-profile"));
-        let output=std::env::var_os("LUMO_AI_QA").map(std::path::PathBuf::from);if let Some(out)=&output{std::fs::create_dir_all(out).unwrap();}
-        for (i,theme) in [Theme::Classic,Theme::Pill].into_iter().enumerate(){
-            clock::hold(Some(100.0+i as f64*100.0));let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);app.st.settings.theme=theme;app.st.page=PageKind::Media;app.st.pinned=false;app.st.notice=None;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.st.ai.draft="Keep this draft".into();app.fullscreen_on=true;app.st.settings.hide_in_fullscreen=true;app.ai_reply_peek=false;app.apply_fullscreen(app.st.now);assert!(app.fullscreen_hidden);app.open_ai(true);assert!(!app.fullscreen_hidden,"explicit AI opening is visible over fullscreen");
-            assert!(!pages::tabs(&app.st).contains(&PageKind::Ai));assert!(!app.st.search.active&&app.expanded&&app.st.page==PageKind::Ai);
-            app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);let body=app.island.body_rect_at(app.cx);assert!((body.w-crate::search::WIDTH).abs()<1.0&&body.h>400.0,"browser-sized standalone AI");
-            for id in ["ai.prompt","ai.models","ai.open-full","ai.keep-open","ai.resume","ai.history","ai.new"]{assert!(app.hits.iter().any(|h|h.id==wid(id)),"workspace control {id}");}
-            assert!(!app.hits.iter().any(|h|h.id==wid("header.settings")),"AI has its own header");
-            if let Some(out)=&output{let now=app.st.now;for step in 1..=12{clock::hold(Some(now+step as f64*0.05));unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}let _=windows::Win32::Graphics::Dwm::DwmFlush();}app.frame(&mut deferred,None);}let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(out.join(format!("ai-workspace-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            let id=app.st.ai.current.id;app.st.settings.ai.resume=true;app.collapse();assert_eq!(app.st.page,PageKind::Media);app.open_ai(false);assert_eq!(app.st.ai.current.id,id);assert_eq!(app.st.ai.draft,"Keep this draft");
-            app.st.settings.ai.keep_open=true;app.search_lost_activation(helper);assert!(app.expanded);app.st.settings.ai.keep_open=false;app.search_lost_activation(helper);assert!(!app.expanded);assert!(app.fullscreen_hidden,"closing AI restores the ordinary fullscreen visibility policy");
-            app.open_ai(false);app.st.ai.pending.push(lumo_core::ai::Attachment{name:"Project notes.pdf".into(),mime:"application/pdf".into(),data:String::new()});let attachments=app.st.ai.pending.len();
-            app.st.ai.scroll=12.0;app.open_ai_window();assert!(app.ai_window.is_some()&&app.st.ai.full_open&&!app.expanded);assert!(app.ai_window.as_ref().unwrap().prompt_focused(),"mini handoff is immediately ready for typing");assert_eq!(app.st.ai.current.id,id);assert_eq!(app.st.ai.draft,"Keep this draft");assert_eq!(app.st.ai.pending.len(),attachments);
-            if let Some(out)=&output{app.ai_window.as_mut().unwrap().capture(&mut app.st,&out.join(format!("ai-mini-{theme:?}.png")));}
-            let mini=app.ai_window.as_ref().unwrap().hwnd;app.st.settings.ai.keep_open=true;app.handle_ai_window(mini,WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(helper.0 as isize));assert!(app.ai_window.is_some(),"mini pin prevents outside dismissal");app.st.settings.ai.keep_open=false;
-            // The native procedure must preserve an activation delivered while
-            // the app cannot be borrowed, just as the island does.
-            unsafe{SendMessageW(mini,WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(helper.0 as isize));let mut queued=MSG::default();assert!(PeekMessageW(&mut queued,mini,crate::ai_window::CHECK_ACTIVATION,crate::ai_window::CHECK_ACTIVATION,PM_REMOVE).as_bool());}
-            MISSED.with(|messages|messages.borrow_mut().clear());APP.with(|slot|*slot.borrow_mut()=Some(app));
-            with_app(|_|unsafe{SendMessageW(mini,crate::ai_window::CHECK_ACTIVATION,WPARAM(0),LPARAM(0));}).unwrap();
-            app=APP.with(|slot|slot.borrow_mut().take().unwrap());
-            unsafe{let mut queued=MSG::default();assert!(PeekMessageW(&mut queued,hwnd,crate::ai_window::CHECK_ACTIVATION,crate::ai_window::CHECK_ACTIVATION,PM_REMOVE).as_bool(),"nested activation checks replay after the App borrow ends");assert_eq!(queued.lParam.0,mini.0 as isize);}
-            let s=app.gfx.scale();unsafe{SetWindowPos(mini,None,0,0,(420.0*s).round()as i32,(500.0*s).round()as i32,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE).unwrap();}
-            app.handle_ai_window(mini,WM_EXITSIZEMOVE,WPARAM(0),LPARAM(0));assert_eq!((app.st.settings.ai.mini_width,app.st.settings.ai.mini_height),(420,500));
-            app.locked=true;app.frame(&mut deferred,None);assert!(!unsafe{IsWindowVisible(mini)}.as_bool());app.locked=false;app.frame(&mut deferred,None);assert!(unsafe{IsWindowVisible(mini)}.as_bool());
-            app.st.cmd(Command::ReturnAiToIsland);app.run_commands(&mut deferred);assert!(app.ai_window.is_none()&&!app.st.ai.full_open&&app.expanded&&app.st.page==PageKind::Ai);assert_eq!(app.st.ai.draft,"Keep this draft");assert_eq!(app.st.ai.current.id,id);
-            app.st.settings.ai.resume=false;app.collapse();assert!(app.st.ai.draft.is_empty()&&app.st.ai.pending.is_empty(),"closing with Resume off releases unsent buffers immediately");app.open_ai(false);assert_ne!(app.st.ai.current.id,id);assert!(app.st.ai.draft.is_empty()&&app.st.ai.pending.is_empty());
-            app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);assert!(!app.hits.iter().any(|h|h.id==wid("ai.send")),"empty prompt cannot send");
-            if let Some(out)=&output{let now=app.st.now;for step in 1..=12{clock::hold(Some(now+step as f64*0.05));unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}let _=windows::Win32::Graphics::Dwm::DwmFlush();}app.frame(&mut deferred,None);}let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(out.join(format!("ai-empty-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            app.open_ai_window();let mini=app.ai_window.as_ref().unwrap().hwnd;app.handle_ai_window(mini,WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(helper.0 as isize));assert!(app.ai_window.is_none()&&!app.expanded,"unpinned mini closes on outside activation");
-            for field in [None,Some(wid("ai.history-filter"))]{app.open_ai(true);app.input.focused=field;app.handle_island(WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(0),&mut deferred);assert!(!app.expanded,"Escape closes AI with any editor focus");}
-            app.open_ai_window();let mini=app.ai_window.as_ref().unwrap().hwnd;app.st.ai.history=true;app.ai_window.as_mut().unwrap().focus_field(wid("ai.history-filter"),0);app.handle_ai_window(mini,WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(0));assert!(app.ai_window.is_none(),"Escape closes mini AI from history");
-            app.open_search();assert!(app.st.search.active&&app.st.page!=PageKind::Ai);app.close_search();
-        }
-        clock::hold(None);app.st.cmds.clear();app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-        if let Some(home)=home{std::env::set_var("LUMO_HOME",home);}else{std::env::remove_var("LUMO_HOME");}
-    }
 
-    #[test]#[ignore="requires a Windows desktop; uses an offline AI fixture"]
-    fn ai_internal_mouse_presses_keep_workspace_focus(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
-        let wheel_point=|p:Point,s:f32|LPARAM(((((p.y*s).round()as u16)as usize)<<16|(p.x*s).round()as u16 as usize)as isize);
-        for theme in [Theme::Classic,Theme::Pill]{
-            let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);app.st.settings.theme=theme;app.st.page=PageKind::Media;app.st.pinned=false;app.st.settings.ai.keep_open=false;app.st.ai.draft="Do not send this draft".into();app.st.notice=None;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.open_ai(true);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            for id in ["ai.history","ai.new","ai.temporary","ai.keep-open","ai.resume","ai.open-full","ai.close","ai.plus","ai.models","ai.send","ai.prompt"]{
-                app.input.focused=Some(wid("ai.prompt"));app.text_focus=true;let at=app.hits.iter().find(|h|h.id==wid(id)).unwrap().rect.center();let at=wheel_point(at,app.gfx.scale());
-                app.handle_island(WM_LBUTTONDOWN,WPARAM(0),at,&mut deferred);
-                assert!(app.expanded&&app.st.page==PageKind::Ai&&app.text_focus,"pressing {id} must keep keyboard focus in the {theme:?} AI workspace");
-                // Test the press of Close/Send/Settings without invoking those
-                // actions. A real press is where the erroneous blur occurred.
-                app.release_mouse();app.input.end_frame();
-            }
-            for (id,open) in [("ai.history",true),("ai.history",false),("ai.plus",true),("ai.plus",false),("ai.models",true)] {
-                let at=app.hits.iter().find(|h|h.id==wid(id)).unwrap().rect.center();let at=wheel_point(at,app.gfx.scale());
-                app.handle_island(WM_LBUTTONDOWN,WPARAM(0),at,&mut deferred);app.frame(&mut deferred,None);app.handle_island(WM_LBUTTONUP,WPARAM(0),at,&mut deferred);app.frame(&mut deferred,None);
-                assert!(app.expanded&&app.text_focus,"clicking {id} must not dismiss AI");
-                assert_eq!(if id=="ai.history"{app.st.ai.history}else if id=="ai.plus"{app.st.ai.attach_menu}else{app.st.ai.model_menu},open);
-                if id=="ai.plus"&&open {let popup=app.hits.iter().find(|h|h.id==wid("ai.attach-surface")).unwrap().rect;let plus=app.hits.iter().find(|h|h.id==wid("ai.plus")).unwrap().rect;assert!((popup.bottom()-(plus.y-8.0)).abs()<0.1,"attachment popup follows its button in {theme:?}");}
-            }
-            assert_eq!(app.st.ai.draft,"Do not send this draft");app.st.ai.close_popovers();app.search_lost_activation(helper);assert!(!app.expanded,"an actual outside activation must still dismiss unpinned AI");app.st.cmds.clear();
-        }
-        app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
 
-    #[test]#[ignore="requires a Windows desktop; no injected user input"]
-    fn wheel_workspaces_dismiss_on_background_press_without_activation_and_release_watch() {
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
-        let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;app.st.power.saver=true;app.st.ai.loaded=true;app.st.settings.set_addon("ai",true);let mut deferred=vec![];
-        let child=unsafe{CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("Lumo child fixture"),WS_CHILD,0,0,10,10,hwnd,None,None,None).unwrap()};
-        for theme in [Theme::Classic,Theme::Pill]{app.st.settings.theme=theme;
-            for ai in [false,true]{
-                if ai{app.open_ai(true);}else{app.open_search();}assert!(app.workspace_dismiss.is_some());app.text_focus=false;app.input.focused=None;
-                app.handle_island(services::workspace_dismiss::OUTSIDE_PRESS,WPARAM(0),LPARAM(child.0 as isize),&mut deferred);assert!(app.expanded,"inside child click keeps the workspace");
-                app.handle_island(services::workspace_dismiss::OUTSIDE_PRESS,WPARAM(0),LPARAM(helper.0 as isize),&mut deferred);
-                assert!(!app.expanded&&!app.st.search.active&&app.workspace_dismiss.is_none(),"background press closes immediately without WM_ACTIVATE");
-                assert_eq!(app.st.closed_view,lumo_core::settings::ClosedView::Time);
-            }
-            app.st.settings.ai.keep_open=true;app.open_ai(true);assert!(app.workspace_dismiss.is_none());app.handle_island(services::workspace_dismiss::OUTSIDE_PRESS,WPARAM(0),LPARAM(helper.0 as isize),&mut deferred);assert!(app.expanded);app.st.settings.ai.keep_open=false;app.sync_workspace_dismiss();assert!(app.workspace_dismiss.is_some());
-            app.st.ai.attaching=true;app.sync_workspace_dismiss();assert!(app.workspace_dismiss.is_none());app.st.ai.attaching=false;
-            app.locked=true;app.sync_workspace_dismiss();assert!(app.workspace_dismiss.is_none());app.locked=false;app.collapse();
-            app.st.settings.search.keep_open=true;app.open_search();assert!(app.workspace_dismiss.is_none());app.handle_island(services::workspace_dismiss::OUTSIDE_PRESS,WPARAM(0),LPARAM(helper.0 as isize),&mut deferred);assert!(app.expanded);app.close_search();app.st.settings.search.keep_open=false;
-            // One continuous contact: no 350-ms quiet gap anywhere in this
-            // sequence, and no synthetic touch or mouse input is injected.
-            app.search_gesture=Default::default();
-            for (delta,t,open,search) in [(-80i16,300.0,true,false),(-40,300.08,true,false),(30,300.24,true,false),(40,300.26,false,false),(20,300.43,false,false),(20,300.57,false,false),(20,300.72,false,false),(80,300.92,false,false),(80,300.94,false,false),(40,300.96,true,true)] {
-                clock::hold(Some(t));app.handle_island(WM_MOUSEHWHEEL,WPARAM((delta as u16 as usize)<<16),LPARAM(0),&mut deferred);
-                assert_eq!((app.expanded,app.st.search.active),(open,search),"continuous-contact gesture at {t}");
-            }
-            app.close_search();
-        }
-        clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
 
     #[test]#[ignore="requires a Windows desktop; uses only Lumo-owned windows"]
     fn search_outside_activation_closes_without_editor_focus_and_after_menu(){
@@ -6273,574 +6748,6 @@ mod tests {
             app.close_search();
         }
         assert!(!app.st.cmds.iter().any(|c|matches!(c,Command::ExecuteSearch(_))));app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
-
-    #[test]#[ignore="native blank browser document in both hosts"]
-    fn browser_opens_blank_without_page_content_or_a_web_renderer(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
-        let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.st.settings.search.web=true;let mut deferred=vec![];
-        for (index,theme)in [Theme::Classic,Theme::Pill].into_iter().enumerate(){
-            clock::hold(Some(100.0+index as f64*100.0));app.st.now=clock::mono();app.st.settings.theme=theme;app.open_search();app.execute_search(crate::search::browser_target("",app.st.settings.search.engine));
-            app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            assert!(crate::browser_home::is_home(&app.st)&&app.search_web.is_none(),"a blank document must not start WebView2 or load an external website");
-            let body=app.island.body_rect_at(app.cx);let bar=crate::search::browser_toolbar(body,false).bar;let page=crate::search::web_rect(body);
-            assert_eq!(bar.h,34.0);assert_eq!(bar.x-body.x,8.0);assert_eq!(page.y-bar.bottom(),6.0);assert_eq!(body.bottom()-page.bottom(),8.0);
-            assert!(app.st.search.address.is_empty()&&app.st.search.navigation.title.is_empty());
-            assert!(!app.hits.iter().any(|h|page.contains(h.rect.center())),"blank content must not expose page widgets");
-            // Reproduce clicking the address, typing, clearing it, then clicking
-            // the native background. The toolbar must leave editing immediately.
-            let address=app.hits.iter().find(|h|h.id==wid("search.query")).unwrap().rect.center();
-            for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP]{let scale=app.gfx.scale();let at=LPARAM((((address.y*scale).round()as u16 as u32)<<16|(address.x*scale).round()as u16 as u32)as isize);app.handle_island(msg,WPARAM(0),at,&mut deferred);app.frame(&mut deferred,None);}
-            app.frame(&mut deferred,None);assert!(app.st.search.address_editing&&app.st.search.address.is_empty(),"the idle prompt must never become editable text");
-            assert!(!app.hits.iter().any(|h|h.id==wid("search.reload")));
-            app.input.keys="example.com".chars().map(KeyInput::Char).collect();app.frame(&mut deferred,None);assert_eq!(app.st.search.address,"example.com");
-            app.input.keys=vec![KeyInput::SelectAll,KeyInput::Backspace];app.frame(&mut deferred,None);assert!(app.st.search.address.is_empty()&&app.st.search.address_editing);
-            assert!(app.input.caret_wake.is_some(),"an empty focused address still needs a visible caret");
-            let background=page.center();for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP]{let scale=app.gfx.scale();let at=LPARAM((((background.y*scale).round()as u16 as u32)<<16|(background.x*scale).round()as u16 as u32)as isize);app.handle_island(msg,WPARAM(0),at,&mut deferred);app.frame(&mut deferred,None);}
-            assert!(!app.st.search.address_editing&&app.input.focused.is_none());assert!(app.st.search.address.is_empty());assert!(app.hits.iter().any(|h|h.id==wid("search.reload")),"background clicks must restore browser controls");
-            if let Some(dir)=std::env::var_os("LUMO_BROWSER_HOME_QA"){let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(dir.join(format!("blank-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            app.toggle_mini_browser();app.frame(&mut deferred,None);assert!(app.st.search.detached&&app.search_web.is_none());
-            app.st.settings.search.mini_width=280;app.st.settings.search.mini_height=200;app.browser_window.as_mut().unwrap().apply_size(&app.st.settings.search);app.browser_window.as_mut().unwrap().mark_dirty();app.frame(&mut deferred,None);
-            assert!(app.browser_window.as_ref().unwrap().test_hit(wid("search.query")).is_some());
-            let mini=app.browser_window.as_ref().unwrap().hwnd;let scale=app.browser_window.as_ref().unwrap().page_bounds().1;
-            let address=app.browser_window.as_ref().unwrap().test_hit(wid("search.query")).unwrap().center();
-            for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP]{let at=LPARAM((((address.y*scale).round()as u16 as u32)<<16|(address.x*scale).round()as u16 as u32)as isize);app.handle_browser_window(mini,msg,WPARAM(0),at);app.frame(&mut deferred,None);}
-            assert!(app.st.search.address_editing&&app.st.search.address.is_empty());
-            for c in "test".chars(){app.handle_browser_window(mini,WM_CHAR,WPARAM(c as usize),LPARAM(0));}app.frame(&mut deferred,None);assert_eq!(app.st.search.address,"test");
-            for _ in 0..4{app.handle_browser_window(mini,WM_KEYDOWN,WPARAM(VK_BACK.0 as usize),LPARAM(0));}app.frame(&mut deferred,None);assert!(app.st.search.address.is_empty()&&app.st.search.address_editing);
-            let background=crate::search::web_rect(lumo_core::geom::Rect::new(0.0,0.0,280.0,200.0)).center();for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP]{let at=LPARAM((((background.y*scale).round()as u16 as u32)<<16|(background.x*scale).round()as u16 as u32)as isize);app.handle_browser_window(mini,msg,WPARAM(0),at);app.frame(&mut deferred,None);}
-            assert!(!app.st.search.address_editing&&app.st.search.address.is_empty());assert!(app.browser_window.as_ref().unwrap().test_hit(wid("search.reload")).is_some());
-            app.toggle_mini_browser();app.frame(&mut deferred,None);assert!(app.st.search.embedded()&&crate::browser_home::is_home(&app.st));app.close_search();
-        }
-        clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
-
-    #[test]#[ignore="native launcher layout, persistent app pins and drag reordering"]
-    fn search_opens_as_a_bar_and_recent_icons_then_expands_only_for_text(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
-        let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;app.st.settings.search.web=true;
-        let all=services::search::scan(&std::sync::atomic::AtomicBool::new(false)).unwrap();app.st.search.apps=all.into_iter().take(20).collect();assert!(!app.st.search.apps.is_empty());
-        let images=services::imaging::search_icons(app.st.search.apps.iter().rev().take(16).map(|e|(e.id.clone(),e.target.clone())).collect(),&std::sync::atomic::AtomicBool::new(false));app.st.search.icons.extend(images);
-        for(i,e)in app.st.search.apps.iter().enumerate(){app.st.store.search_usage.insert(e.id.clone(),lumo_core::search::Usage{count:1,last:i as u64+1});}
-        let first=app.st.search.apps[0].clone();let browser=lumo_core::search::BROWSER_ID;
-        let packet=|p:Point,scale:f32|LPARAM((((p.y*scale).round()as u16 as u32)<<16|(p.x*scale).round()as u16 as u32)as isize);
-        let mut deferred=vec![];
-        for(index,theme)in [Theme::Classic,Theme::Pill].into_iter().enumerate(){
-            app.st.store.search_pins=lumo_core::search::default_pins();assert!(lumo_core::search::set_pinned(&mut app.st.store.search_pins,&first,true));
-            let base=100.0+index as f64*100.0;clock::hold(Some(base));app.st.now=base;app.st.settings.theme=theme;app.open_search();
-            app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            let before=app.st.settings.clone();app.st.settings.search.web=false;app.settings_changed(&before);app.frame(&mut deferred,None);assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.recent",wid(browser))));assert!(app.st.store.search_pins.iter().any(|id|id==browser));
-            let before=app.st.settings.clone();app.st.settings.search.web=true;app.settings_changed(&before);app.frame(&mut deferred,None);assert!(app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.recent",wid(browser))));
-            let body=app.island.body_rect_at(app.cx);let width=app.hits.iter().find(|h|h.id==wid("search.query")).unwrap().rect.w;assert_eq!(width,body.w-48.0);
-            let expected=crate::search::recent_capacity(body.w).min(app.st.search.apps.len()+1);
-            assert_eq!(app.hits.iter().filter(|h|h.id==crate::ui::wid_n("search.recent",wid(browser))||app.st.search.apps.iter().any(|e|h.id==crate::ui::wid_n("search.recent",wid(&e.id)))).count(),expected);
-            assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.result",0)||h.id==wid("search.web")));
-            assert_eq!(app.st.search.view.as_ref().unwrap().selected().unwrap().id,browser);assert!((body.h-112.0).abs()<1.0);
-            let browser_rect=app.hits.iter().find(|h|h.id==crate::ui::wid_n("search.recent",wid(browser))).unwrap().rect;
-            let app_rect=app.hits.iter().find(|h|h.id==crate::ui::wid_n("search.recent",wid(&first.id))).unwrap().rect;assert!(browser_rect.x<app_rect.x);
-            assert_eq!(app.hits.iter().filter(|h|h.id==crate::ui::wid_n("search.recent",wid(&first.id))).count(),1,"a frequent app must not duplicate a pin");
-            app.search_context_menu(Some(browser_rect.center()),&mut deferred);assert!(matches!(deferred.last(),Some(Deferred::SearchMenu(e,_))if e.is_browser()));app.st.search.context_menu=false;deferred.clear();
-            // Exercise real capture/move/release rather than injecting a reorder command.
-            let scale=app.gfx.scale();app.handle_island(WM_LBUTTONDOWN,WPARAM(0),packet(browser_rect.center(),scale),&mut deferred);app.frame(&mut deferred,None);
-            app.handle_island(WM_MOUSEMOVE,WPARAM(1),packet(app_rect.center(),scale),&mut deferred);app.frame(&mut deferred,None);
-            app.handle_island(WM_LBUTTONUP,WPARAM(0),packet(app_rect.center(),scale),&mut deferred);app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-            assert_eq!(app.st.store.search_pins,[first.id.clone(),browser.into()]);assert!(app.st.search.active&&!app.st.search.embedded()&&app.search_web.is_none(),"dragging a browser pin must not launch it");
-            let encoded=serde_json::to_string(&app.st.store).unwrap();let restarted=AppState::new(Settings::default(),serde_json::from_str(&encoded).unwrap());assert_eq!(restarted.store.search_pins,app.st.store.search_pins);
-            let before=app.st.store.search_pins.clone();let source=app.hits.iter().find(|h|h.id==crate::ui::wid_n("search.recent",wid(browser))).unwrap().rect.center();let outside=Point::new(body.right()-12.0,body.bottom()-12.0);
-            app.handle_island(WM_LBUTTONDOWN,WPARAM(0),packet(source,scale),&mut deferred);app.frame(&mut deferred,None);app.handle_island(WM_MOUSEMOVE,WPARAM(1),packet(outside,scale),&mut deferred);app.frame(&mut deferred,None);app.handle_island(WM_LBUTTONUP,WPARAM(0),packet(outside,scale),&mut deferred);app.frame(&mut deferred,None);
-            assert_eq!(app.st.store.search_pins,before);assert!(app.st.search.active&&!app.st.search.embedded(),"dropping outside pins cancels without opening the app");
-
-            app.input.mouse=None;app.frame(&mut deferred,None);
-            if let Some(dir)=std::env::var_os("LUMO_SEARCH_REWORK_QA"){let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(dir.join(format!("pins-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            for _ in 0..40{app.handle_island(WM_KEYDOWN,WPARAM(VK_DOWN.0 as usize),LPARAM(0),&mut deferred);}app.frame(&mut deferred,None);
-            let last=app.st.search.view.as_ref().unwrap().selected().unwrap().id;assert!(app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.recent",wid(&last))),"keyboard navigation must reveal apps beyond the visible strip");
-            for _ in 0..40{app.handle_island(WM_KEYDOWN,WPARAM(VK_UP.0 as usize),LPARAM(0),&mut deferred);}app.frame(&mut deferred,None);
-            app.input.keys="lumo browser".chars().map(KeyInput::Char).collect();app.frame(&mut deferred,None);clock::hold(Some(base+0.25));app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            assert!(app.st.search.view.as_ref().unwrap().selected().unwrap().is_browser());assert_eq!(app.hits.iter().find(|h|h.id==wid("search.query")).unwrap().rect.w,width);
-            app.input.keys=vec![KeyInput::SelectAll,KeyInput::Backspace];app.frame(&mut deferred,None);clock::hold(Some(base+0.5));app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            assert!(app.st.search.view.as_ref().unwrap().query.is_empty());assert!(!app.hits.iter().any(|h|h.id==wid("search.browser")||h.id==crate::ui::wid_n("search.result",0)));
-            assert!(app.st.search.web_url.is_none(),"showing and arranging Search must not start a browser");
-            let browser_rect=app.hits.iter().find(|h|h.id==crate::ui::wid_n("search.recent",wid(browser))).unwrap().rect;
-            for msg in [WM_LBUTTONDOWN,WM_LBUTTONUP]{app.handle_island(msg,WPARAM(0),packet(browser_rect.center(),scale),&mut deferred);app.frame(&mut deferred,None);}app.frame(&mut deferred,None);
-            assert!(app.st.search.embedded()&&crate::browser_home::is_home(&app.st)&&app.search_web.is_none());assert!(app.st.store.search_usage.contains_key(browser));app.close_search();
-        }
-        clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
-
-    #[test]#[ignore="requires a Windows desktop and installed apps"]
-    fn inline_search_renders_icons_keyboard_filters_and_collapses_in_both_themes() {
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
-        let all=services::search::scan(&std::sync::atomic::AtomicBool::new(false)).unwrap();
-        let mut apps:Vec<_>=all.iter().filter(|e|["dia","media player","windows media","mediainfo"].iter().any(|n|e.title.to_lowercase().contains(n))).take(6).cloned().collect();
-        for entry in &all{if apps.len()>=6{break;}if !apps.iter().any(|e|e.id==entry.id){apps.push(entry.clone());}}
-        app.st.search.apps=apps;
-        let items=app.st.search.apps.iter().map(|e|(e.id.clone(),e.target.clone())).collect();
-        let images=services::imaging::search_icons(items,&std::sync::atomic::AtomicBool::new(false));
-        assert!(images.iter().filter(|(_,i)|i.is_some()).count()>=3,"Windows supplies actual app icons");
-        for (_,image) in &images{if let Some(image)=image{assert_eq!((image.width,image.height),(48,48));assert!(image.pixels.chunks_exact(4).any(|p|p[3]>0));assert!(image.pixels.chunks_exact(4).any(|p|p[3]==0),"icons preserve native transparency");}}
-        app.st.search.icons.extend(images);
-        for (i,entry) in app.st.search.apps.iter().enumerate(){app.st.store.search_usage.insert(entry.id.clone(),lumo_core::search::Usage{count:(20-i)as u32,last:i as u64});}
-        for (index,theme) in [Theme::Classic,Theme::Pill].into_iter().enumerate(){
-            let now=100.0+index as f64*100.0;clock::hold(Some(now));app.st.now=now;app.st.settings.theme=theme;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.st.notice=None;app.st.pinned=true;app.expanded=false;app.mode=activities::collapsed_mode(&app.st);app.island.snap(app.geom_for(&app.mode));
-            app.st.settings.search.web=false;let initial=app.island.current();app.open_search();app.frame(&mut deferred,None);clock::hold(Some(now+0.05));app.frame(&mut deferred,None);let middle=app.island.current();assert!(middle.w>initial.w&&middle.h>initial.h);
-            for step in 1..=70{clock::hold(Some(now+0.05+step as f64/60.0));app.frame(&mut deferred,None);}
-            assert!(app.st.search.active&&app.expanded&&app.island.settled());assert!(app.hits.iter().any(|h|h.id==wid("search.query")));
-            assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.filter",0)||h.id==wid("search.settings")),"no filter chips or footer gear");
-            assert!(!app.hits.iter().any(|h|h.id==wid("search.close")),"local search has no close control");
-            assert!(!app.hits.iter().any(|h|h.id==wid("search.keep_open")||h.id==wid("search.resume")),"page controls belong only to the browser");
-            assert!(!app.hits.iter().any(|h|h.id==wid("search.browser")),"web search off must not expose an active browser button");
-            assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.result",0)),"empty Search has no full result rows");
-            assert!(app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.recent",crate::ui::wid(&app.st.search.apps[0].id))));
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);std::fs::create_dir_all(&root).unwrap();let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(root.join(format!("island-search-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            app.handle_island(WM_KEYDOWN,WPARAM(VK_DOWN.0 as usize),LPARAM(0),&mut deferred);app.frame(&mut deferred,None);assert_eq!(app.st.search.view.as_ref().unwrap().selected,1);
-            let id=app.st.search.view.as_ref().unwrap().selected().unwrap().id;let hit=app.hits.iter().find(|h|h.id==crate::ui::wid_n("search.recent",crate::ui::wid(&id))).unwrap().rect.center();app.search_context_menu(Some(hit),&mut deferred);assert!(matches!(deferred.last(),Some(Deferred::SearchMenu(entry,_))if matches!(entry.target,lumo_core::search::Target::App(_))));app.st.search.context_menu=false;deferred.clear();
-            for c in "no-app-has-this-name-987".chars(){app.handle_island(WM_CHAR,WPARAM(c as usize),LPARAM(0),&mut deferred);}app.frame(&mut deferred,None);
-            assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.result",0)),"no stale result after a query change");
-            app.handle_island(WM_KEYDOWN,WPARAM(VK_RETURN.0 as usize),LPARAM(0),&mut deferred);app.frame(&mut deferred,None);assert!(app.st.search.active&&app.text_focus);
-            app.st.settings.search.web=true;app.frame(&mut deferred,None);assert!(app.hits.iter().any(|h|h.id==wid("search.web")));
-            assert!(!app.hits.iter().any(|h|h.id==wid("search.browser")),"typing hides the browser icon");
-            for step in 1..=65{clock::hold(Some(now+1.3+step as f64/60.0));app.frame(&mut deferred,None);}
-            assert!(app.island.settled());let empty_body=app.island.body_rect_at(app.cx);assert!((empty_body.h-204.0).abs()<1.0,"empty search shrinks to its content");let action=app.hits.iter().find(|h|h.id==wid("search.web")).unwrap().rect;assert!(action.bottom()<=empty_body.bottom()-16.0,"the whole web action remains clickable inside the island");
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(root.join(format!("search-empty-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            app.st.settings.search.google_suggestions=true;
-            app.sync_search_suggestions();assert!(app.st.search.suggestions.due.is_some() && app.st.search.suggestions.pending.is_none(),"typing only arms one debounce wake");
-            let query=app.st.search.view.as_ref().unwrap().query.trim().to_owned();let serial=app.st.search.suggestions.serial;
-            app.st.search.suggestions.due=None;app.st.search.suggestions.pending=Some((serial,std::sync::Arc::new(services::http::Cancel::default())));
-            crate::search::apply_suggestions(&mut app.st,crate::search::SuggestionsEvent{request:serial,query,items:vec!["Lumo desktop".into(),"Lumo Windows".into(),"Lumo mini browser".into()]});
-            app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            assert!(app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.suggestion",0)));
-            app.handle_island(WM_KEYDOWN,WPARAM(VK_DOWN.0 as usize),LPARAM(0),&mut deferred);app.frame(&mut deferred,None);
-            assert!(matches!(app.st.search.view.as_ref().unwrap().selected().unwrap().target,lumo_core::search::Target::Web{query,..}if query=="Lumo desktop"));
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(root.join(format!("search-suggestions-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            let before=app.st.settings.clone();app.st.settings.search.google_suggestions=false;app.settings_changed(&before);
-            assert!(app.st.search.view.as_ref().unwrap().suggestions.is_empty() && app.st.search.suggestions.pending.is_none() && app.st.search.suggestions.due.is_none());
-            // A single exact match must use one compact row, with no tall empty list.
-            app.input.keys=vec![KeyInput::SelectAll];app.input.keys.extend("About your PC".chars().map(KeyInput::Char));app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.result",1)));assert!(app.island.body_rect_at(app.cx).h<130.0);
-            assert!(!app.hits.iter().any(|h|h.id==wid("search.browser")),"nonempty query uses the whole field");
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(root.join(format!("search-single-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            // Ctrl+Enter explicitly searches even with a local app/settings match.
-            {let body=app.island.body_rect_at(app.cx);let dirty=RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h};let mut canvas=app.gfx.begin(dirty).unwrap();let mut input=crate::ui::Input::default();input.ctrl=true;input.focused=Some(wid("search.query"));input.keys.push(KeyInput::Enter);let mut hits=vec![];let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,app.st.now);crate::search::draw(&mut ui,&mut app.st,body);drop(ui);drop(canvas);app.gfx.end().unwrap();}
-            assert!(app.st.cmds.iter().any(|c|matches!(c,Command::ExecuteSearch(lumo_core::search::Target::Web{query,url})if query=="About your PC"&&Some(url)==app.st.settings.search.engine.url(query).as_ref())));app.st.cmds.clear();
-            app.input.keys=vec![KeyInput::SelectAll];app.input.keys.extend("hirunews.lk".chars().map(KeyInput::Char));app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(root.join(format!("search-visit-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            let action=app.hits.iter().find(|h|h.id==wid("search.web")).unwrap().rect.center();app.search_context_menu(Some(action),&mut deferred);
-            assert!(matches!(deferred.last(),Some(Deferred::SearchMenu(entry,_))if entry.title=="Visit" && matches!(&entry.target,lumo_core::search::Target::Web{url,..}if url=="https://hirunews.lk")));app.st.search.context_menu=false;deferred.clear();
-            for action in [Some("search.web"),None] {
-                let body=app.island.body_rect_at(app.cx);let dirty=RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h};let mut canvas=app.gfx.begin(dirty).unwrap();let mut input=crate::ui::Input::default();
-                if let Some(id)=action{input.clicked=Some((wid(id),MouseButton::Left));}else{input.focused=Some(wid("search.query"));input.keys.push(KeyInput::Enter);}
-                let mut hits=vec![];let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,app.st.now);crate::search::draw(&mut ui,&mut app.st,body);drop(ui);drop(canvas);app.gfx.end().unwrap();
-                assert!(app.st.cmds.iter().any(|c|matches!(c,Command::ExecuteSearch(lumo_core::search::Target::Web{url,..})if url=="https://hirunews.lk")),"direct visit via {action:?}");app.st.cmds.clear();
-            }
-            app.st.settings.search.services=true;
-            app.st.search.integrations=vec![lumo_core::search::Entry::new("service-demo".into(),"Lumo demo service".into(),"Running · Windows service".into(),"services",lumo_core::search::Group::Service,lumo_core::search::Target::Service(lumo_core::search::Service{name:"LumoDemoMissingService".into(),state:4,accepts_stop:true}))];
-            app.input.keys=vec![KeyInput::SelectAll];app.input.keys.extend("Lumo demo service".chars().map(KeyInput::Char));app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            let stop_id=crate::search::service_action_id("LumoDemoMissingService",false);
-            assert!(app.hits.iter().any(|h|h.id==stop_id));
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(root.join(format!("search-service-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-            {let body=app.island.body_rect_at(app.cx);let dirty=RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h};let mut canvas=app.gfx.begin(dirty).unwrap();let mut input=crate::ui::Input::default();input.clicked=Some((stop_id,MouseButton::Left));let mut hits=vec![];let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,app.st.now);crate::search::draw(&mut ui,&mut app.st,body);drop(ui);drop(canvas);app.gfx.end().unwrap();}
-            assert!(app.st.cmds.iter().any(|c|matches!(c,Command::SearchService{name,start:false}if name=="LumoDemoMissingService")));app.st.cmds.clear();
-            let running=app.st.search.integrations[0].clone();
-            if let lumo_core::search::Target::Service(service)=&mut app.st.search.integrations[0].target{service.state=1;service.accepts_stop=false;}
-            crate::search::refresh(&mut app.st);
-            // A Stop click captured before a state refresh cannot become Start.
-            {let body=app.island.body_rect_at(app.cx);let dirty=RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h};let mut canvas=app.gfx.begin(dirty).unwrap();let mut input=crate::ui::Input::default();input.clicked=Some((stop_id,MouseButton::Left));let mut hits=vec![];let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,app.st.now);crate::search::draw(&mut ui,&mut app.st,body);drop(ui);drop(canvas);app.gfx.end().unwrap();}
-            assert!(!app.st.cmds.iter().any(|c|matches!(c,Command::SearchService{..})),"stale Stop click must not execute Start");app.st.cmds.clear();app.st.search.integrations[0]=running;
-            // Disabling the source must reject a queued/stale service action.
-            app.st.settings.search.services=false;app.search_service("LumoDemoMissingService",false);assert!(!app.st.search.action_pending);app.st.search.integrations.clear();
-            app.handle_island(WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(0),&mut deferred);assert!(!app.expanded&&!app.st.search.active);
-            for step in 1..=90{clock::hold(Some(now+2.0+step as f64/60.0));app.frame(&mut deferred,None);}assert!(app.st.search.view.is_none());
-            app.st.settings.search.web=false;
-        }
-        // No search history: opening the launcher must not invent suggestions.
-        app.st.store.search_usage.clear();app.open_search();app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.result",0)));
-        app.close_search();clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
-
-    #[test]#[ignore="requires a Windows desktop and installed WebView2"]
-    fn ai_site_menu_handoffs_ready_notices_and_rest_are_offline(){
-        use std::time::{Duration,Instant};
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        unsafe{OleInitialize(None).unwrap();}
-        let home=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.tools/ai-sites-app-qa-home");
-        std::fs::create_dir_all(&home).unwrap();std::env::set_var("LUMO_HOME",home);
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();
-        let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
-        let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;
-        let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);
-        app.monitor.rect.top+=80;app.monitor.work.top+=80;
-        app.st.settings.ai.keep_open=true;app.st.settings.ai.resume=true;app.st.settings.ai.models_url.clear();app.st.ai.key_present=false;app.st.ai.loaded=true;app.st.ai.draft="Unsent native draft".into();clock::hold(None);
-        let mut deferred=vec![];app.open_ai(true);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        app.input.clicked=Some((wid("ai.providers"),MouseButton::Left));app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-        assert!(app.st.ai.sites.menu);
-        for i in 0..5{assert!(app.hits.iter().any(|h|h.id==crate::ui::wid_n("ai.provider",i)));}
-        for i in [5,6,7]{assert!(!app.hits.iter().any(|h|h.id==crate::ui::wid_n("ai.provider",i)),"the AI picker must contain the remaining providers only, without Perplexity or settings entries");}
-        // Render the real picker with Enter while withholding side effects;
-        // choosing a website must not send the native composer's draft.
-        {
-            let dirty=RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h};let body=app.island.body_rect_at(app.cx);
-            let mut canvas=app.gfx.begin(dirty).unwrap();let mut input=crate::ui::Input::default();input.keys=vec![KeyInput::Down,KeyInput::Enter];let mut hits=vec![];
-            let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,app.st.now);crate::pages::ai::draw_chat(&mut ui,&mut app.st,crate::pages::ai::workspace_area(body),false);drop(ui);drop(canvas);app.gfx.end().unwrap();
-            assert!(app.st.cmds.contains(&Command::SelectAiSite(Some(crate::ai_sites::Site::ChatGpt))));
-            assert!(!app.st.cmds.contains(&Command::Ai(crate::ai::Action::Send)));app.st.cmds.clear();app.st.ai.sites.menu=true;
-        }
-        if let Some(dir)=std::env::var_os("LUMO_AI_SITES_QA"){
-            // Let the existing finite opening fade settle before visual QA.
-            std::thread::sleep(Duration::from_millis(350));app.frame(&mut deferred,None);
-            let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();let(w,h,p,_)=app.selftest_capture();
-            crate::png::save_rgba(dir.join("ai-provider-menu.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();
-        }
-        app.st.ai.sites=crate::ai_sites::State{selected:Some(crate::ai_sites::Site::ChatGpt),url:"about:blank".into(),..Default::default()};
-        app.sync_ai_web();
-        let pump=|app:&mut App,predicate:&dyn Fn(&App)->bool|{
-            let end=Instant::now()+Duration::from_secs(20);
-            while !predicate(app){assert!(Instant::now()<end,"AI website fixture timed out");unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}app.sync_ai_web();std::thread::sleep(Duration::from_millis(10));}
-        };
-        pump(&mut app,&|app|app.ai_web.as_ref().is_some_and(|web|web.status().0));
-        let web=app.ai_web.as_ref().unwrap().test_web().unwrap();
-        unsafe{web.NavigateToString(w!("<!doctype html><body style='margin:0;background:#18314a;color:white'><h1>Local website fixture</h1><p>Full client area; no address bar.</p></body>")).unwrap();}
-        app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        let capture=|app:&mut App,name:&str|{
-            let Some(dir)=std::env::var_os("LUMO_AI_SITES_QA")else{return;};
-            for _ in 0..8{unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}app.frame(&mut deferred,None);unsafe{let _=windows::Win32::Graphics::Dwm::DwmFlush();}std::thread::sleep(Duration::from_millis(30));}
-            let(x,y,w,h,radius)=if let Some(window)=app.ai_window.as_mut(){window.draw(&mut app.st).unwrap();let mut r=RECT::default();unsafe{GetWindowRect(window.hwnd,&mut r).unwrap();}(r.left,r.top,r.right-r.left,r.bottom-r.top,24.0*window.page_bounds().1)}else{let b=app.island.body_rect_at(app.cx);let s=app.gfx.scale();(app.surface.x+(b.x*s).round()as i32,app.surface.y+(b.y*s).round()as i32,(b.w*s).round()as i32,(b.h*s).round()as i32,app.island.current().r*s)};
-            unsafe{
-                use windows::Win32::Graphics::Gdi::*;
-                let dc=GetDC(None);let mem=CreateCompatibleDC(dc);let mut bits=std::ptr::null_mut();let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{biSize:std::mem::size_of::<BITMAPINFOHEADER>()as u32,biWidth:w,biHeight:-h,biPlanes:1,biBitCount:32,biCompression:BI_RGB.0,..Default::default()},..Default::default()};
-                let bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,None,0).unwrap();let old=SelectObject(mem,bitmap);BitBlt(mem,0,0,w,h,dc,x,y,SRCCOPY|CAPTUREBLT).unwrap();let mut pixels=std::slice::from_raw_parts(bits.cast::<u8>(),(w*h*4)as usize).to_vec();
-                for(px,py)in[(w/2,h/2),(6,h/2),(w-6,h/2),(w/2,h-6)]{
-                    let offset=((py*w+px)*4)as usize;
-                    for(channel,expected)in [0x4a_u8,0x31,0x18].into_iter().enumerate(){assert!(pixels[offset+channel].abs_diff(expected)<=3,"{name}: the actual page must fill pixel ({px},{py}), got {:?}",&pixels[offset..offset+3]);}
-                }
-                for(i,p)in pixels.chunks_exact_mut(4).enumerate(){let px=(i%w as usize)as f32+0.5;let py=(i/w as usize)as f32+0.5;let dx=(radius-px).max(px-(w as f32-radius)).max(0.0);let dy=(radius-py).max(py-(h as f32-radius)).max(0.0);if dx*dx+dy*dy>radius*radius{p.fill(0);}else{p[3]=255;}}
-                crate::png::save_rgba(std::path::PathBuf::from(dir).join(format!("{name}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();SelectObject(mem,old);let _=DeleteObject(bitmap);let _=DeleteDC(mem);ReleaseDC(None,dc);
-            }
-        };
-        let mut capture=capture;capture(&mut app,"ai-website-island-offline");
-        for id in ["ai.keep-open","ai.open-full","ai.close","ai.providers"]{assert!(app.hits.iter().any(|h|h.id==wid(id)));}
-        let close=app.hits.iter().find(|h|h.id==wid("ai.close")).unwrap().rect;let popup=crate::ai_sites::toolbar(app.island.body_rect_at(app.cx));assert!((popup.right()-close.right()-8.0).abs()<0.1,"close has the same small right inset as the overlay");
-
-        for id in ["ai.history","ai.new","ai.temporary","ai.prompt","search.query"]{assert!(!app.hits.iter().any(|h|h.id==wid(id)));}
-        assert_eq!(app.ai_web.as_ref().unwrap().parent(),hwnd);
-        app.open_ai_window();let mini=app.ai_window.as_ref().unwrap().hwnd;
-        {let(client,_)=app.ai_window.as_ref().unwrap().page_bounds();let mut outer=RECT::default();unsafe{GetWindowRect(mini,&mut outer).unwrap();}assert_eq!((client.right,client.bottom),(outer.right-outer.left,outer.bottom-outer.top),"the website gets the entire frameless client area");}
-        assert_eq!(app.ai_web.as_ref().unwrap().parent(),mini);assert_eq!(app.ai_web.as_ref().unwrap().test_web().unwrap(),web);
-        app.ai_window.as_mut().unwrap().draw(&mut app.st).unwrap();
-        unsafe{use windows::Win32::Graphics::Gdi::{CreateRectRgn,GetWindowRgn,PtInRegion,DeleteObject};
-            let region=CreateRectRgn(0,0,0,0);assert!(GetWindowRgn(mini,region).0!=0);
-            let(client,_)=app.ai_window.as_ref().unwrap().page_bounds();
-            for(x,y)in[(0,0),(client.right-1,0),(0,client.bottom-1),(client.right-1,client.bottom-1)]{assert!(!PtInRegion(region,x,y).as_bool(),"a real website must not expose the native chat backing at its corners");}let _=DeleteObject(region);
-        }
-        app.st.settings.ai.keep_open=false;
-        let dialog=unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("Owned website dialog fixture"),WS_POPUP,0,0,80,80,mini,None,windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap(),None).unwrap()};
-        app.handle_ai_window(mini,WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(dialog.0 as isize));assert!(app.ai_window.is_some(),"website-owned dialogs must not dismiss the mini window");unsafe{DestroyWindow(dialog).unwrap();}app.st.settings.ai.keep_open=true;
-        capture(&mut app,"ai-website-mini-offline");
-        app.return_ai_host();app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        app.st.settings.ai.keep_open=false;
-        let dialog=unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("Owned website dialog fixture"),WS_POPUP,0,0,80,80,hwnd,None,windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap(),None).unwrap()};
-        app.search_lost_activation(dialog);assert!(app.expanded,"website-owned dialogs must not dismiss the island");unsafe{DestroyWindow(dialog).unwrap();}app.st.settings.ai.keep_open=true;
-        assert!(!unsafe{IsWindow(mini)}.as_bool());assert_eq!(app.ai_web.as_ref().unwrap().parent(),hwnd);assert_eq!(app.ai_web.as_ref().unwrap().test_web().unwrap(),web);
-        for reason in 0..3{
-            app.locked=reason==0;app.display_off=reason==1;app.st.power.saver=reason==2;app.sync_ai_web();assert!(app.ai_web_resting);
-            app.locked=false;app.display_off=false;app.st.power.saver=false;app.sync_ai_web();assert!(!app.ai_web_resting);
-        }
-        unsafe{web.ExecuteScript(w!("chrome.webview.postMessage({channel:'lumo.ai-site',kind:'working'})"),&webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|r,_|r))).unwrap();}
-        pump(&mut app,&|app|app.st.ai.sites.working);let viewport=app.ai_web.as_ref().unwrap().test_viewport();app.collapse();app.island.snap(app.geom_for(&app.target_mode()));app.sync_ai_web();assert!(app.ai_web.is_some()&&!app.ai_web_resting,"an explicitly submitted reply can finish when the island closes");
-        assert_eq!(app.ai_web.as_ref().unwrap().test_viewport(),viewport,"closing the island must not resize an in-flight website into a compact viewport");
-        unsafe{web.ExecuteScript(w!("chrome.webview.postMessage({channel:'lumo.ai-site',kind:'ready',text:'Offline completed answer'})"),&webview2_com::ExecuteScriptCompletedHandler::create(Box::new(|r,_|r))).unwrap();}
-        pump(&mut app,&|app|app.st.ai.sites.ready.is_some());assert!(app.st.notice.as_ref().unwrap().is_ai_reply());assert!(app.ai_web_resting);
-        app.run_inline_action(InlineAction::Hide);assert!(app.st.ai.sites.ready.is_none()&&app.st.notice.is_none());
-        app.st.settings.ai.resume=false;app.sync_ai_web();assert_eq!(app.ai_web.as_ref().unwrap().test_web().unwrap(),web,"closing websites retains the exact page even when local-chat Resume is off");
-        assert_eq!(app.st.ai.draft,"Unsent native draft","website lifetime must not discard the native chat draft");
-        app.select_ai_site(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();OleUninitialize();}
-    }
-
-    #[test]#[ignore="requires a Windows desktop and installed WebView2"]
-    fn web_results_render_inside_the_layered_island_and_close_with_it(){
-        use std::{rc::Rc,cell::Cell,time::{Duration,Instant}};
-        use windows::core::Interface;
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        unsafe{OleInitialize(None).unwrap();}
-        let home=std::env::current_dir().unwrap().join(".tools/search-v2-web-island");std::fs::create_dir_all(&home).unwrap();std::env::set_var("LUMO_HOME",home);
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;app.st.settings.search.web=true;let mut deferred=vec![];clock::hold(None);
-        app.open_search();app.execute_search(lumo_core::search::Target::Web{query:"fixture".into(),url:"about:blank".into()});
-        let deadline=Instant::now()+Duration::from_secs(20);
-        while !app.search_web.as_ref().unwrap().status().0{assert!(Instant::now()<deadline,"WebView2 startup timed out");unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}app.frame(&mut deferred,None);std::thread::sleep(Duration::from_millis(10));}
-        let web=app.search_web.as_ref().unwrap().test_web().unwrap();let ready=Rc::new(Cell::new(false));let done=ready.clone();let mut token=windows::Win32::System::WinRT::EventRegistrationToken::default();
-        unsafe{
-            web.add_NavigationCompleted(&webview2_com::NavigationCompletedEventHandler::create(Box::new(move|web,_|{if let Some(web)=web{let done=done.clone();web.ExecuteScript(w!("document.body?.dataset.ready || ''"),&webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move|code,value|{code?;if value=="\"yes\""{done.set(true);}Ok(())})))?;}Ok(())})),&mut token).unwrap();
-            web.NavigateToString(w!("<!doctype html><html style='background:rgb(21,43,67)'><head><title>Lumo browser fixture</title></head><body data-ready='yes' style='margin:0;background:rgb(21,43,67);color:white'>Lumo embedded web results</body></html>")).unwrap();
-        }
-        let deadline=Instant::now()+Duration::from_secs(10);
-        while !ready.get(){assert!(Instant::now()<deadline,"offline page did not render");unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}app.frame(&mut deferred,None);std::thread::sleep(Duration::from_millis(10));}
-        app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        let body=app.island.body_rect_at(app.cx);let scale=app.gfx.scale();let at=POINT{x:app.surface.x+(body.center().x*scale)as i32,y:app.surface.y+((body.y+180.0)*scale)as i32};
-        let deadline=Instant::now()+Duration::from_secs(3);let mut pixel=COLORREF(0);
-        loop{app.frame(&mut deferred,None);unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}let _=windows::Win32::Graphics::Dwm::DwmFlush();let dc=windows::Win32::Graphics::Gdi::GetDC(None);pixel=windows::Win32::Graphics::Gdi::GetPixel(dc,at.x,at.y);windows::Win32::Graphics::Gdi::ReleaseDC(None,dc);}
-            if (pixel.0&255).abs_diff(21)<8 && ((pixel.0>>8)&255).abs_diff(43)<8 && ((pixel.0>>16)&255).abs_diff(67)<8{break;}assert!(Instant::now()<deadline,"web content must be visible inside the island, pixel={:06x}",pixel.0);std::thread::sleep(Duration::from_millis(30));}
-        unsafe{assert!(IsChild(hwnd,WindowFromPoint(at)).as_bool(),"web content must receive input through the island aperture");}
-        for id in ["search.back","search.reload","search.external","search.query","search.keep_open","search.resume"]{assert!(app.hits.iter().any(|h|h.id==wid(id)),"browser toolbar: {id}");}
-        assert!(!app.hits.iter().any(|h|h.id==wid("search.close")),"embedded browser has no close control");
-        assert_eq!(app.st.search.navigation.title,"Lumo browser fixture","idle address bar receives the actual document title");
-        assert!((app.island.body_rect_at(app.cx).w-crate::search::WIDTH).abs()<1.0,"tall browser preserves launcher width");
-        {
-            let result=Rc::new(std::cell::RefCell::new(None));let finished=result.clone();
-            unsafe{web.ExecuteScript(w!("innerWidth >= 500 && innerWidth <= 560 && navigator.userAgent.includes('Windows') && !navigator.userAgent.includes('Mobile')"),&webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move|code,value|{code?;*finished.borrow_mut()=Some(value);Ok(())}))).unwrap();}
-            let deadline=Instant::now()+Duration::from_secs(5);while result.borrow().is_none(){assert!(Instant::now()<deadline);unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}std::thread::sleep(Duration::from_millis(10));}
-            assert_eq!(result.borrow().as_deref(),Some("true"),"narrow window renders at normal scale with a desktop user agent");
-        }
-        assert!(!app.hits.iter().any(|h|h.id==wid("search.browser")),"the webpage uses its address toolbar instead of the local Search browser button");
-        // Typing in the omnibox must preserve the current page/controller.
-        let original=app.st.search.navigation.url.clone();
-        app.search_web_action(crate::search_web::Action::Address);
-        assert_eq!(unsafe{GetFocus()},hwnd);assert!(app.input.selection_all);
-        app.frame(&mut deferred,None);assert!(!app.hits.iter().any(|h|matches!(h.id,id if id==wid("search.back")||id==wid("search.reload")||id==wid("search.external"))),"editing hides every browser icon");
-        app.input.keys=vec![KeyInput::SelectAll,KeyInput::Char('x')];app.frame(&mut deferred,None);
-        assert_eq!(app.st.search.address,"x");assert!(app.search_web.is_some());assert_eq!(app.st.search.navigation.url,original);
-        app.st.search.address=original;app.st.search.address_dirty=false;app.input.focused=None;
-        // Native DirectWrite pointer geometry must round-trip Unicode, and
-        // pointer drags must select exact text rather than just move the caret.
-        {
-            let mut field="Wi😀fi".to_string();let field_id=wid("search.query");let mut input=crate::ui::Input{focused:Some(field_id),..Default::default()};let mut hits=vec![];
-            let mut canvas=app.gfx.begin(RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h}).unwrap();let style=crate::gfx::TextStyle::body();let rect=Rect::new(20.0,20.0,500.0,42.0);let x=rect.x+43.0;
-            let positions:Vec<_>=(0..=5).map(|i|canvas.text_caret(&field,&style,10000.0,i).0).collect();
-            for i in 0..=5{assert_eq!(canvas.text_position(&field,&style,positions[i]+0.1),i,"Unicode pointer/caret round trip {i}");}
-            input.just_pressed=true;input.down=true;input.pressed_id=Some(field_id);input.press_pos=Some(Point::new(x+positions[2]+0.1,40.0));input.mouse=input.press_pos;
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,0.0);ui.text_input_capsule(field_id,rect,&mut field,"Search",128,app.st.accent);}
-            assert_eq!(input.caret,2);input.end_frame();
-            input.just_pressed=true;input.press_pos=Some(Point::new(x+positions[1]+0.1,40.0));input.mouse=Some(Point::new(x+positions[3]+0.1,40.0));
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,0.0);ui.text_input_capsule(field_id,rect,&mut field,"Search",128,app.st.accent);}
-            input.end_frame();
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,0.0);ui.text_input_capsule(field_id,rect,&mut field,"Search",128,app.st.accent);}
-            assert_eq!((input.selection_anchor,input.caret),(Some(1),3));input.down=false;input.pressed_id=None;input.released=Some((field_id,Point::new(x+positions[4]+0.1,40.0)));input.keys=vec![KeyInput::Copy];
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,0.0);ui.text_input_capsule(field_id,rect,&mut field,"Search",128,app.st.accent);}
-            assert_eq!(input.clipboard_write.as_deref(),Some("i😀f"));assert_eq!(input.caret,4);input.released=None;input.keys=vec![KeyInput::Char('o'),KeyInput::Char('k')];
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,0.0);ui.text_input_capsule(field_id,rect,&mut field,"Search",128,app.st.accent);}
-            assert_eq!(field,"Woki");input.keys=vec![KeyInput::SelectHome,KeyInput::Cut];
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut input,&mut hits,0.0);ui.text_input_capsule(field_id,rect,&mut field,"Search",128,app.st.accent);}
-            assert_eq!(field,"i");assert_eq!(input.clipboard_write.as_deref(),Some("Wok"));
-            let mut url="https://example.com/one/two?q=three".to_owned();let mut address_input=crate::ui::Input::default();address_input.focused=Some(field_id);address_input.just_pressed=true;address_input.pressed_id=Some(field_id);address_input.press_pos=Some(Point::new(rect.x+120.0,rect.center().y));address_input.double_click=true;
-            {let mut ui=crate::ui::Ui::new(&mut canvas,&mut address_input,&mut hits,0.0);ui.address_input(field_id,rect,&mut url,app.st.accent,None);}
-            assert_eq!((address_input.selection_anchor,address_input.caret),(Some(0),url.chars().count()),"double-click selects the complete URL across slashes");drop(canvas);app.gfx.end().unwrap();
-        }
-        app.frame(&mut deferred,None);
-        // Both native clipping and the upper visual must keep the corners out
-        // of the page, while the middle remains an interactive WebView child.
-        unsafe {use windows::Win32::Graphics::Gdi::*;let region=CreateRectRgn(0,0,0,0);assert!(GetWindowRgn(app.search_web.as_ref().unwrap().test_host(),region).0>0);assert!(!PtInRegion(region,0,0).as_bool());assert!(PtInRegion(region,50,50).as_bool());let _=DeleteObject(region);}
-        {
-            // Check the island's GPU aperture against the native clipping too.
-            app.gfx.request_capture(RECT{left:0,top:0,right:app.surface.w,bottom:app.surface.h});app.frame(&mut deferred,None);
-            let pixels=app.gfx.take_capture();let s=app.gfx.scale();let page=crate::search::snapped_web_rect(app.island.body_rect_at(app.cx),s);
-            let(left,top,right,bottom)=((page.x*s).round() as i32,(page.y*s).round() as i32,(page.right()*s).round() as i32,(page.bottom()*s).round() as i32);
-            unsafe{use windows::Win32::Graphics::Gdi::*;let region=CreateRectRgn(0,0,0,0);GetWindowRgn(app.search_web.as_ref().unwrap().test_host(),region);
-                // An 8-DIP inset puts the page bounding box across the outer
-                // rounded corners. Exclude the island's own transparent/AA
-                // edge, and also ensure the child cannot bleed outside it.
-                let body=app.island.body_rect_at(app.cx);let mask=HitMask{rect:None,notch:None,pill:Some((body.inset(2.0/s,2.0/s),app.island.current().r-2.0/s))};
-                for y in top..bottom{for x in left..right{let inside=mask.contains(Point::new((x as f32+0.5)/s,(y as f32+0.5)/s));let child=PtInRegion(region,x-left,y-top).as_bool();if inside&&pixels[((y*app.surface.w+x)*4+3) as usize]<250{assert!(child,"uncovered island pixel ({x},{y})");}if child{assert!(inside,"web content outside island at ({x},{y})");}}}let _=DeleteObject(region);}
-        }
-        // Detach the live controller, rather than creating a second page.
-        let kept=app.search_web.as_ref().unwrap().test_web().unwrap();
-        app.switch_search_browser(false);app.sync_search_web();assert!(!app.st.search.embedded()&&!app.st.search.web_visible);assert_eq!(app.search_web.as_ref().unwrap().test_web().unwrap(),kept);
-        app.switch_search_browser(true);app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);assert!(app.st.search.embedded());assert_eq!(app.search_web.as_ref().unwrap().test_web().unwrap(),kept);
-        app.toggle_mini_browser();app.frame(&mut deferred,None);
-        app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        let mini=app.browser_window.as_ref().unwrap().hwnd;
-        assert!(app.st.search.detached && !app.st.search.active && !app.expanded);
-        assert_eq!(app.search_web.as_ref().unwrap().test_web().unwrap(),kept);
-        unsafe {assert!(IsChild(mini,app.search_web.as_ref().unwrap().test_host()).as_bool());}
-        app.search_web_action(crate::search_web::Action::Address);assert_eq!(unsafe{GetFocus()},mini);
-        app.handle_island(crate::search_web::PAGE_FOCUS,WPARAM(0),LPARAM(0),&mut deferred);
-        for scale in [1.0,1.25,1.5,2.0] {
-            app.browser_window.as_mut().unwrap().test_resize(scale);app.sync_search_web();
-            let bounds=app.browser_window.as_ref().unwrap().page_bounds().0;
-            app.st.search.navigation.loading=false;
-            let (_,_,idle)=app.browser_window.as_mut().unwrap().capture(&mut app.st);
-            app.st.search.navigation.loading=true;app.st.search.navigation.progress=0.5;
-            let (w,h,half)=app.browser_window.as_mut().unwrap().capture(&mut app.st);
-            app.st.search.navigation.progress=1.0;
-            let (_,_,full)=app.browser_window.as_mut().unwrap().capture(&mut app.st);
-            let px=|pixels:&[u8],x:f32,y:f32|pixels[((y*scale).round() as usize*w as usize+(x*scale).round() as usize)*4];
-            // The progress tint reaches the field's far edge and full height,
-            // including the area behind the trailing reload/stop control.
-            for (x,y) in [(600.0,36.0),(450.0,22.0)] {assert!(px(&full,x,y)>px(&half,x,y)+8,"full-field progress at {scale}x ({x},{y})");}
-            let bar=crate::search::browser_toolbar(Rect::new(0.0,0.0,w as f32/scale,h as f32/scale),true).bar;
-            // Loading must never paint the square corners outside the field's
-            // rounded outline (the island notch mask has a flat top).
-            for (x,y) in [(bar.x+1.0,bar.y+1.0),(bar.right()-1.0,bar.y+1.0),(bar.x+1.0,bar.bottom()-1.0),(bar.right()-1.0,bar.bottom()-1.0)] {
-                let index=((y*scale).round() as usize*w as usize+(x*scale).round() as usize)*4;
-                for channel in 0..4 {assert!(full[index+channel].abs_diff(idle[index+channel])<=2,"loading corner at {scale}x ({x},{y}) channel {channel}");}
-            }
-            unsafe {
-                use windows::Win32::Graphics::Gdi::*;
-                let region=CreateRectRgn(0,0,0,0);assert!(GetWindowRgn(app.search_web.as_ref().unwrap().test_host(),region).0>0);
-                // Every transparent aperture pixel must be backed by native
-                // page pixels. A mismatch is a hole through to the desktop.
-                for y in bounds.top..bounds.bottom {for x in bounds.left..bounds.right {
-                    if full[((y*w+x)*4+3) as usize]<250 {assert!(PtInRegion(region,x-bounds.left,y-bounds.top).as_bool(),"uncovered aperture pixel at {scale}x ({x},{y})");}
-                }}
-                let _=DeleteObject(region);
-            }
-            if let Some(root)=std::env::var_os("LUMO_SEARCH_QA") {
-                let root=std::path::PathBuf::from(root);std::fs::create_dir_all(&root).unwrap();
-                crate::png::save_rgba(root.join(format!("mini-browser-loading-{scale}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&half)).unwrap();
-            }
-        }
-        // Exercise real editor input and the debounce scope, using an injected
-        // response so native QA never sends a query to Google.
-        app.st.search.navigation.loading=false;let suggestions_before=app.st.settings.search.google_suggestions;app.st.settings.search.google_suggestions=true;
-        app.search_web_action(crate::search_web::Action::Address);
-        for ch in "lumo browser".chars(){app.handle_browser_window(mini,WM_CHAR,WPARAM(ch as usize),LPARAM(0));}
-        app.frame(&mut deferred,None);app.sync_search_suggestions();
-        assert_eq!(app.st.search.suggestions.query,"lumo browser");assert!(app.st.search.suggestions.address&&app.st.search.suggestions.due.is_some());
-        let request=app.st.search.suggestions.serial;app.st.search.suggestions.due=None;app.st.search.suggestions.pending=Some((request,std::sync::Arc::new(services::http::Cancel::default())));
-        crate::search::apply_suggestions(&mut app.st,crate::search::SuggestionsEvent{request,query:"lumo browser".into(),items:vec!["Lumo Windows".into(),"Lumo mini browser".into()]});
-        app.browser_window.as_mut().unwrap().mark_dirty();app.frame(&mut deferred,None);
-        // A real query dropdown must occlude the native page without resizing it.
-        app.sync_search_web();let (bounds,scale)=app.browser_window.as_ref().unwrap().page_bounds();
-        let cover=crate::search::address_cover(&app.st,Rect::new(0.0,0.0,(bounds.right+16) as f32/scale,680.0),scale);
-        unsafe{use windows::Win32::Graphics::Gdi::*;let region=CreateRectRgn(0,0,0,0);GetWindowRgn(app.search_web.as_ref().unwrap().test_host(),region);assert!(!PtInRegion(region,30,2).as_bool(),"suggestions occlude native page pixels");let _=DeleteObject(region);}assert!(cover>0);
-        if let Some(root)=std::env::var_os("LUMO_SEARCH_QA"){let root=std::path::PathBuf::from(root);let(w,h,p)=app.browser_window.as_mut().unwrap().capture(&mut app.st);crate::png::save_rgba(root.join("address-suggestions.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-        app.handle_browser_window(mini,WM_KEYDOWN,WPARAM(VK_DOWN.0 as usize),LPARAM(0));app.frame(&mut deferred,None);assert_eq!(app.st.search.address_selected,Some(0));
-        let page_before=app.st.search.navigation.url.clone();
-        app.handle_browser_window(mini,WM_KEYDOWN,WPARAM(VK_TAB.0 as usize),LPARAM(0));
-        assert_eq!(app.st.search.address,"Lumo Windows");assert!(app.st.search.address_suggestions.is_empty());assert_eq!(app.st.search.navigation.url,page_before);
-        app.handle_browser_window(mini,WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(0));app.frame(&mut deferred,None);
-        assert!(app.browser_window.is_some()&&!app.st.search.address_editing&&app.st.search.address_suggestions.is_empty(),"Escape cancels address editing before closing the mini browser");
-        app.search_web_action(crate::search_web::Action::Address);app.st.search.address="mouse query".into();app.st.search.address_dirty=true;
-        app.st.search.suggestions.query="mouse query".into();app.st.search.suggestions.address=true;let request=app.st.search.suggestions.serial;
-        app.st.search.suggestions.pending=Some((request,std::sync::Arc::new(services::http::Cancel::default())));
-        crate::search::apply_suggestions(&mut app.st,crate::search::SuggestionsEvent{request,query:"mouse query".into(),items:vec!["mouse chosen".into()]});app.browser_window.as_mut().unwrap().mark_dirty();app.frame(&mut deferred,None);
-        let rect=app.browser_window.as_ref().unwrap().test_hit(crate::ui::wid_n("search.address-suggestion",0)).unwrap();let scale=app.browser_window.as_ref().unwrap().page_bounds().1;
-        let x=(rect.center().x*scale).round()as u16;let y=(rect.center().y*scale).round()as u16;let at=LPARAM((u32::from(x)|(u32::from(y)<<16))as isize);
-        app.handle_browser_window(mini,WM_LBUTTONDOWN,WPARAM(1),at);app.frame(&mut deferred,None);assert!(app.st.search.address_editing&&!app.st.search.address_suggestions.is_empty());
-        app.handle_browser_window(mini,WM_LBUTTONUP,WPARAM(0),at);app.browser_window.as_mut().unwrap().draw(&mut app.st).unwrap();
-        assert!(app.st.cmds.contains(&Command::NavigateSearchWeb(app.st.settings.search.engine.url("mouse chosen").unwrap())),"a suggestion mouse click applies the chosen query");app.st.cmds.clear();
-        app.browser_window.as_mut().unwrap().blur_address();app.st.search.address_dirty=false;app.st.search.suggestions.cancel();
-        app.st.settings.search.google_suggestions=suggestions_before;app.sync_search_web();
-        app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-        // A real screen pixel and HWND hit must both come from the detached
-        // webpage, not just an empty transparent aperture in its chrome.
-        let bounds=app.browser_window.as_ref().unwrap().page_bounds().0;
-        let mut mini_rect=RECT::default();unsafe{GetWindowRect(mini,&mut mini_rect).unwrap();}
-        let mini_at=POINT{x:mini_rect.left+(bounds.left+bounds.right)/2,y:mini_rect.top+(bounds.top+bounds.bottom)/2};
-        let deadline=Instant::now()+Duration::from_secs(4);
-        loop{unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}let _=windows::Win32::Graphics::Dwm::DwmFlush();let dc=windows::Win32::Graphics::Gdi::GetDC(None);let pixel=windows::Win32::Graphics::Gdi::GetPixel(dc,mini_at.x,mini_at.y);windows::Win32::Graphics::Gdi::ReleaseDC(None,dc);
-            if (pixel.0&255).abs_diff(21)<8 && ((pixel.0>>8)&255).abs_diff(43)<8 && ((pixel.0>>16)&255).abs_diff(67)<8{break;}assert!(Instant::now()<deadline,"detached page must be visible, pixel={:06x}",pixel.0);}
-            app.frame(&mut deferred,None);std::thread::sleep(Duration::from_millis(15));}
-        unsafe{assert!(IsChild(mini,WindowFromPoint(mini_at)).as_bool(),"detached page receives pointer input");}
-        let paints=app.browser_window.as_ref().unwrap().paints;
-        app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-        assert_eq!(app.browser_window.as_ref().unwrap().paints,paints,"idle mini browser chrome must not repaint with island frames");
-        app.locked=true;app.frame(&mut deferred,None);assert!(!app.st.search.web_visible && !unsafe{IsWindowVisible(mini)}.as_bool());
-        app.locked=false;app.frame(&mut deferred,None);assert!(app.st.search.web_visible && unsafe{IsWindowVisible(mini)}.as_bool());
-        assert_eq!(app.search_web.as_ref().unwrap().test_web().unwrap(),kept);
-        app.st.cmd(Command::ToggleSearchResume);app.run_commands(&mut deferred);app.st.cmd(Command::ToggleSearchResume);app.run_commands(&mut deferred);
-        assert!(app.browser_window.is_some(),"turning off Resume must not close an open mini browser");
-        let scale=app.browser_window.as_ref().unwrap().page_bounds().1;
-        unsafe{SetWindowPos(mini,None,0,0,(389.0*scale).round() as i32,(317.0*scale).round() as i32,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE).unwrap();}
-        app.handle_browser_window(mini,WM_EXITSIZEMOVE,WPARAM(0),LPARAM(0));app.run_commands(&mut deferred);
-        assert_eq!((app.st.settings.search.mini_width,app.st.settings.search.mini_height),(389,317),"arbitrary mini dimensions are saved");
-        app.open_search();app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        assert!(app.st.search.active && app.st.search.detached && !app.st.search.embedded());
-        assert!(app.hits.iter().any(|h|h.id==wid("search.query")) && app.hits.iter().any(|h|h.id==crate::ui::wid_n("search.recent",wid(lumo_core::search::BROWSER_ID))) && !app.hits.iter().any(|h|h.id==wid("search.mini")),"local app search and its browser action stay available beside the mini browser");
-        app.close_search();assert!(app.search_web.is_some() && app.browser_window.is_some());
-        app.toggle_mini_browser();assert!(app.browser_window.is_none() && !app.st.search.detached && app.st.search.active);
-        assert_eq!(app.search_web.as_ref().unwrap().test_web().unwrap(),kept);
-        unsafe{assert!(IsChild(hwnd,app.search_web.as_ref().unwrap().test_host()).as_bool());assert!(!IsWindow(mini).as_bool());}
-        app.toggle_mini_browser();app.frame(&mut deferred,None);
-        let reopened=app.browser_window.as_ref().unwrap();let s=reopened.page_bounds().1;let mut r=RECT::default();unsafe{GetClientRect(reopened.hwnd,&mut r).unwrap();}
-        assert!((r.right as f32/s-389.0).abs()<1.0 && (r.bottom as f32/s-317.0).abs()<1.0,"reopening retains the chosen mini size");
-        let before=app.st.settings.clone();app.st.settings.search.mini_width=560;app.st.settings.search.mini_height=680;app.settings_changed(&before);
-        app.toggle_mini_browser();
-        app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        if let Some(root)=std::env::var_os("LUMO_SEARCH_QA") {
-            // Optional live visual QA uses an isolated test browser profile.
-            if let Ok(url)=std::env::var("LUMO_BROWSER_QA_URL") {
-                app.search_web.as_ref().unwrap().navigate(&url);
-                let end=Instant::now()+Duration::from_secs(20);
-                loop {unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}app.frame(&mut deferred,None);if !app.st.search.navigation.loading&&app.st.search.navigation.url.starts_with("https://"){break;}assert!(Instant::now()<end,"visual QA page timed out: {:?}",app.st.search.navigation);std::thread::sleep(Duration::from_millis(20));}
-            }
-            let root=std::path::PathBuf::from(root);std::fs::create_dir_all(&root).unwrap();
-            // Move only this fixture below other always-on-top islands, so a
-            // running user copy cannot appear over the native capture.
-            app.monitor.rect.top+=80;app.monitor.work.top+=80;app.layout_surface_for(960.0,660.0);
-            let qa_modes=(app.st.settings.search.keep_open,app.st.settings.search.resume_page);app.st.settings.search.keep_open=true;app.st.settings.search.resume_page=true;
-            for theme in [Theme::Classic,Theme::Pill]{
-                app.st.settings.theme=theme;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.island.snap(app.geom_for(&app.target_mode()));
-                for _ in 0..4{app.frame(&mut deferred,None);unsafe{let _=windows::Win32::Graphics::Dwm::DwmFlush();}std::thread::sleep(Duration::from_millis(30));}
-                let body=app.island.body_rect_at(app.cx);let scale=app.gfx.scale();let w=(body.w*scale).round()as i32;let h=(body.h*scale).round()as i32;let x=app.surface.x+(body.x*scale).round()as i32;let y=app.surface.y+(body.y*scale).round()as i32;
-                unsafe {
-                    use windows::Win32::Graphics::Gdi::*;
-                    let dc=GetDC(None);let mem=CreateCompatibleDC(dc);let mut bits=std::ptr::null_mut();let info=BITMAPINFO{bmiHeader:BITMAPINFOHEADER{biSize:std::mem::size_of::<BITMAPINFOHEADER>()as u32,biWidth:w,biHeight:-h,biPlanes:1,biBitCount:32,biCompression:BI_RGB.0,..Default::default()},..Default::default()};
-                    let bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&mut bits,None,0).unwrap();let old=SelectObject(mem,bitmap);BitBlt(mem,0,0,w,h,dc,x,y,SRCCOPY|CAPTUREBLT).unwrap();let mut pixels=std::slice::from_raw_parts(bits.cast::<u8>(),(w*h*4)as usize).to_vec();
-                    let radius=app.island.current().r;let mask=HitMask{rect:None,notch:(!pill::on(theme)).then_some((body,radius,SHOULDER)),pill:pill::on(theme).then_some((body,radius))};
-                    for (i,p) in pixels.chunks_exact_mut(4).enumerate(){p[3]=if mask.contains(Point::new(body.x+(i%w as usize)as f32/scale,body.y+(i/w as usize)as f32/scale)){255}else{0};if p[3]==0{p.fill(0);}}
-                    crate::png::save_rgba(root.join(format!("search-browser-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();SelectObject(mem,old);let _=DeleteObject(bitmap);let _=DeleteDC(mem);ReleaseDC(None,dc);
-                }
-            }
-            app.st.settings.search.keep_open=qa_modes.0;app.st.settings.search.resume_page=qa_modes.1;
-            app.toggle_mini_browser();app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-            let mini=app.browser_window.as_ref().unwrap().hwnd;
-            unsafe{let mut r=RECT::default();GetWindowRect(mini,&mut r).unwrap();SetWindowPos(mini,HWND_TOPMOST,r.left,120,0,0,SWP_NOSIZE|SWP_NOACTIVATE).unwrap();}
-            app.search_web.as_ref().unwrap().parent_moved();app.browser_window.as_mut().unwrap().mark_dirty();app.frame(&mut deferred,None);
-            unsafe{let _=windows::Win32::Graphics::Dwm::DwmFlush();}
-            app.browser_window.as_mut().unwrap().capture_screen(&mut app.st,&root.join("mini-browser.png"));
-            // Capture an action hint over a real offline WebView, rather than
-            // only the fallback page painted by the toolbar unit fixture.
-            let mut client=RECT::default();unsafe{GetClientRect(mini,&mut client).unwrap();}
-            let scale=app.browser_window.as_ref().unwrap().page_bounds().1;
-            let toolbar=crate::search::browser_toolbar(Rect::new(0.0,0.0,client.right as f32/scale,client.bottom as f32/scale),true);
-            let point=toolbar.pin.center();let x=(point.x*scale).round()as u32;let y=(point.y*scale).round()as u32;
-            app.handle_browser_window(mini,WM_MOUSEMOVE,WPARAM(0),LPARAM(((y<<16)|x)as isize));
-            app.frame(&mut deferred,None);unsafe{let _=windows::Win32::Graphics::Dwm::DwmFlush();}
-            app.browser_window.as_mut().unwrap().capture_screen(&mut app.st,&root.join("mini-browser-action-hint.png"));
-            app.handle_browser_window(mini,0x02a3,WPARAM(0),LPARAM(0));
-            app.toggle_mini_browser();app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);
-        }
-        // Pin only prevents automatic dismissal; explicit close still works.
-        app.st.cmd(Command::ToggleSearchKeepOpen);app.run_commands(&mut deferred);app.text_focus=true;app.hovering=false;
-        app.handle_island(WM_ACTIVATE,WPARAM(WA_INACTIVE as usize),LPARAM(0),&mut deferred);app.pointer_left();
-        assert!(app.st.search.active&&!app.collapse_due&&app.st.settings.search.keep_open);
-        app.st.cmd(Command::ToggleSearchKeepOpen);app.run_commands(&mut deferred);
-        app.st.cmd(Command::ToggleSearchResume);app.run_commands(&mut deferred);
-        let retained=app.search_web.as_ref().unwrap().test_web().unwrap();let marked=Rc::new(Cell::new(false));let marked_done=marked.clone();
-        unsafe{retained.ExecuteScript(w!("window.lumoRetainedPage='kept'; document.body.style.minHeight='2400px'; window.scrollTo(0,300);"),&webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move|code,_|{code?;marked_done.set(true);Ok(())}))).unwrap();}
-        let deadline=Instant::now()+Duration::from_secs(5);
-        while !marked.get(){assert!(Instant::now()<deadline);unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}std::thread::sleep(Duration::from_millis(10));}
-        app.close_search();assert!(!app.st.search.active&&!app.st.search.web_visible&&app.search_web.is_some());
-        let suspended=retained.cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3>().unwrap();let deadline=Instant::now()+Duration::from_secs(5);
-        loop{unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}let mut asleep=BOOL(0);unsafe{suspended.IsSuspended(&mut asleep).unwrap();}if asleep.as_bool(){break;}assert!(Instant::now()<deadline,"retained page must suspend while collapsed");std::thread::sleep(Duration::from_millis(10));}
-        let deadline=Instant::now()+Duration::from_secs(4);while app.st.search.view.is_some(){app.frame(&mut deferred,None);assert!(Instant::now()<deadline,"search closing animation did not release the active view");std::thread::sleep(Duration::from_millis(15));}
-        assert!(app.st.search.view.is_none()&&app.st.search.saved_view.is_some(),"retained view must not keep the closed frame clock running");
-        app.open_search();assert!(!app.st.search.embedded(),"Search always opens as an empty launcher");app.open_browser();assert_eq!(app.search_web.as_ref().unwrap().test_web().unwrap(),retained,"explicit browser mode reuses the same page and history");
-        let checked=Rc::new(RefCell::new(None));let checked_done=checked.clone();
-        unsafe{retained.ExecuteScript(w!("window.lumoRetainedPage + ':' + window.scrollY"),&webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move|code,value|{code?;*checked_done.borrow_mut()=Some(value);Ok(())}))).unwrap();}
-        let deadline=Instant::now()+Duration::from_secs(5);while checked.borrow().is_none(){assert!(Instant::now()<deadline);unsafe{let mut msg=MSG::default();while PeekMessageW(&mut msg,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&msg);DispatchMessageW(&msg);}}std::thread::sleep(Duration::from_millis(10));}
-        assert_eq!(checked.borrow().as_deref(),Some("\"kept:300\""));
-        app.st.cmd(Command::ToggleSearchResume);app.run_commands(&mut deferred);assert!(!app.st.settings.search.resume_page);app.island.snap(app.geom_for(&app.target_mode()));app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-        let deadline=Instant::now()+Duration::from_secs(4);while !app.st.search.web_visible{app.frame(&mut deferred,None);assert!(Instant::now()<deadline,"resumed browser did not become visible");std::thread::sleep(Duration::from_millis(15));}
-        unsafe{let _=windows::Win32::Graphics::Dwm::DwmFlush();}let body=app.island.body_rect_at(app.cx);let at=POINT{x:app.surface.x+(body.center().x*app.gfx.scale())as i32,y:app.surface.y+((body.y+180.0)*app.gfx.scale())as i32};
-        assert_eq!(app.search_web.as_ref().unwrap().test_swipe(at).0,1,"horizontal packets over browser content are forwarded");
-        let mut packet=MSG::default();assert!(unsafe{PeekMessageW(&mut packet,hwnd,crate::search_web::SWIPE,crate::search_web::SWIPE,PM_REMOVE)}.as_bool());app.handle_island(packet.message,packet.wParam,packet.lParam,&mut deferred);assert!(!app.st.search.active && app.search_web.is_none(),"a browser swipe closes the same island and destroys its controller");
-        app.open_search();app.execute_search(lumo_core::search::Target::Web{query:"fixture".into(),url:"about:blank".into()});
-        app.handle_island(WM_SYSKEYDOWN,WPARAM(VK_LEFT.0 as usize),LPARAM(1<<29),&mut deferred);
-        assert!(app.st.search.active&&crate::browser_home::is_home(&app.st),"Alt+Left from the first page returns to Home");app.close_search();
-        // Route a real native close-button click through the app-owned popup
-        // procedure, including a controller that is still being created.
-        app.open_search();app.execute_search(lumo_core::search::Target::Web{query:"fixture".into(),url:"about:blank".into()});
-        APP.with(|slot|*slot.borrow_mut()=Some(app));
-        let(mini,at)=with_app(|app|{app.toggle_mini_browser();app.frame(&mut deferred,None);let w=app.browser_window.as_ref().unwrap();let scale=w.page_bounds().1;let mut r=RECT::default();unsafe{GetClientRect(w.hwnd,&mut r).unwrap();}let close=crate::search::browser_toolbar(Rect::new(0.0,0.0,r.right as f32/scale,r.bottom as f32/scale),true).close.unwrap().center();(w.hwnd,LPARAM((((close.y*scale).round() as u16 as usize)<<16 | (close.x*scale).round() as u16 as usize) as isize))}).unwrap();
-        unsafe{SendMessageW(mini,WM_LBUTTONDOWN,WPARAM(0),at);}
-        with_app(|app|app.frame(&mut deferred,None)).unwrap();
-        unsafe{SendMessageW(mini,WM_LBUTTONUP,WPARAM(0),at);}
-        with_app(|app|{app.frame(&mut deferred,None);assert!(app.browser_window.is_none() && app.search_web.is_none() && !app.st.search.detached);}).unwrap();
-        let mut app=APP.with(|slot|slot.borrow_mut().take().unwrap());
-        unsafe{assert!(!IsWindow(mini).as_bool());}
-        drop(web);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();OleUninitialize();}
     }
 
     /// The window's centre in DIPs (any value: the geometry follows it).
@@ -7001,192 +6908,5 @@ mod tests {
 
 #[cfg(test)]mod ai_native_tests {
     use super::*;
-    #[test]
-    #[ignore="requires a Windows desktop"]
-    fn disabling_ai_closes_surfaces_and_blocks_stale_commands_and_replies() {
-        unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT { DefWindowProcW(hwnd, msg, wp, lp) }
-        window::register_classes(test_proc, test_proc).unwrap();
-        let hwnd = window::create_island_window().unwrap();
-        let helper = window::create_helper_window().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let sink = EventSink::new(tx, SendHwnd::new(hwnd));
-        let mut app = App::new(hwnd, helper, sink, rx, Settings::default(), Store::default(), Some("unused".into()), false, false).unwrap();
-        app.settings_writable = false;
-        let sample = crate::ai_window::sample_state_for_selftest();
-        app.st.ai = sample.ai;
-        app.st.settings.ai = sample.settings.ai;
-        app.st.settings.set_addon("ai", true);
-        app.st.page = PageKind::Ai;
-        app.st.ai.busy = true;
-        app.st.ai.request = 10;
-        app.st.ai.draft = "Keep this draft".into();
-        app.open_ai_window();
-        let before = app.st.settings.clone();
-        let message_count = app.st.ai.current.messages.len();
-        app.st.settings.set_addon("ai", false);
-        app.settings_changed(&before);
-        assert_eq!(app.st.settings.ai, before.ai);
-        assert_eq!(app.st.ai.draft, "Keep this draft");
-        assert!(!app.st.ai.busy && !app.st.ai.full_open);
-        assert!(app.ai_window.is_none() && app.ai_ctrl_watch.is_none());
-        assert_eq!(app.st.page, PageKind::Addons);
-        app.on_event(AppEvent::Ai(crate::ai::Event::Reply { request: 10, chat: 1, result: Ok(lumo_core::ai::Message { role: "assistant".into(), text: "Late reply".into(), ..Default::default() }), images: vec![], unavailable: None }));
-        assert!(app.st.ai.ready_reply.is_none());
-        assert_eq!(app.st.ai.current.messages.len(), message_count);
-        app.st.cmd(Command::OpenAiWindow);
-        app.run_commands(&mut vec![]);
-        assert!(app.ai_window.is_none());
-        app.set_page(PageKind::Ai);
-        assert_eq!(app.st.page, PageKind::Media);
-        app.hovering = true;
-        app.frame(&mut vec![], None);
-        assert!(app.ai_ctrl_watch.is_none());
-        app.st.cmds.clear();
-        app.clock.set_active(false);
-        app.gfx.set_shown(false);
-        unsafe { DestroyWindow(hwnd).unwrap(); DestroyWindow(helper).unwrap(); }
-    }
-    #[test]
-    #[ignore="requires a Windows desktop"]
-    fn ready_reply_overrides_music_focus_and_compact_action_stays_open() {
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();
-        let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));
-        let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;
-        let mut deferred=vec![];
-        let point=|p:Point,s:f32|LPARAM(((((p.y*s).round() as i32 as u16) as usize)<<16|((p.x*s).round() as i32 as u16) as usize) as isize);
-        for (ti,theme) in [Theme::Classic,Theme::Pill].into_iter().enumerate() {
-            for activity in 0..3 {
-                let base=1500.0+ti as f64*300.0+activity as f64*80.0;clock::hold(Some(base));
-                let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);
-                app.st.settings.theme=theme;app.st.settings.collapse_delay_ms=0;app.st.settings.open_on_hover=false;
-                app.st.notice=None;app.st.hud=None;app.st.pinned=false;app.st.aside=false;app.fullscreen_on=false;app.widgets_open=false;
-                app.st.media=if activity!=1 {Some(crate::state::MediaSession{app_id:"Spotify.exe".into(),app_name:"Spotify".into(),music_source:Some(lumo_core::nowplaying::MusicSource::Streaming),title:"Fixture".into(),artist:"Artist".into(),album:"Album".into(),art:None,art_color:None,timeline:lumo_core::timeline::Timeline::new(20.0,400.0,base,true),can_prev:true,can_next:true,can_play_pause:true,can_seek:true,track_key:"fixture".into()})}else{None};
-                app.st.pomodoro.run=if activity!=0 {lumo_core::pomodoro::RunState::Running{ends_at:base+1500.0}}else{lumo_core::pomodoro::RunState::Idle};
-                if activity==1 {app.st.ai.snapshot();app.st.ai.current=lumo_core::ai::Chat{id:77,..Default::default()};}
-                app.st.page=if activity==1 {PageKind::Focus}else{PageKind::Media};app.expanded=true;app.hovering=true;app.mode=Mode::Expanded(app.st.page);
-                app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
-                app.st.ai.busy=true;app.st.ai.request=1;app.st.ai.running_chat=1;
-                app.on_event(AppEvent::Ai(crate::ai::Event::Reply{request:1,chat:1,result:Ok(lumo_core::ai::Message{role:"assistant".into(),text:"# Answer ready\nThe result is here.".into(),..Default::default()}),images:vec![],unavailable:None}));
-                assert!(app.st.notice.as_ref().unwrap().is_ai_reply(),"another open page must not suppress a ready reply");
-                assert!(!app.st.cmds.iter().any(|c|matches!(c,Command::Play(_))));app.st.cmds.clear();
-                app.collapse();app.hovering=false;app.input.mouse=None;
-                app.fullscreen_on=true;app.st.settings.hide_in_fullscreen=true;app.apply_fullscreen(base);
-                clock::hold(Some(base+30.0));app.st.now=base+30.0;app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
-                assert_eq!(app.mode,Mode::Notice);assert!(app.st.ai.ready_reply.is_some());assert!(!app.fullscreen_hides(app.st.now));
-                if activity==0 {
-                    let preview=app.st.ai.ready_reply.as_ref().unwrap().preview.clone();
-                    app.run_inline_action(InlineAction::Hide);
-                    assert!(app.st.ai.ready_reply.is_none() && app.st.notice.is_none() && !app.expanded);
-                    assert!(app.fullscreen_hides(app.st.now),"dismiss returns to the normal visibility policy");
-                    app.st.ai.ready_reply=Some(crate::ai::ReadyReply{chat:1,preview});crate::ai::announce_ready(&mut app.st);app.apply_fullscreen(app.st.now);
-                }
-                if let Some(root)=std::env::var_os("LUMO_AI_QA") {let root=std::path::PathBuf::from(root);std::fs::create_dir_all(&root).unwrap();let(w,h,p,_) = app.selftest_capture();crate::png::save_rgba(root.join(format!("reply-ready-{theme:?}-{activity}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-                // A timer/status notice can show briefly without losing the reply.
-                app.st.notify(Icon::Timer,palette::ORANGE,"Focus status","Fixture",1.0,Some(NoticeAction::OpenPage(PageKind::Focus)));
-                clock::hold(Some(base+32.0));app.st.now=base+32.0;app.tick();assert!(app.st.notice.as_ref().unwrap().is_ai_reply());
-                app.widgets_open=true;app.apply_fullscreen(app.st.now);assert!(app.fullscreen_hides(app.st.now));
-                clock::hold(Some(base+50.0));app.st.now=base+50.0;app.tick();assert!(app.st.ai.ready_reply.is_some());
-                app.widgets_open=false;app.apply_fullscreen(app.st.now);app.frame(&mut deferred,None);app.island.snap(app.geom_for(&Mode::Notice));app.frame(&mut deferred,None);
-                let body=app.island.body_rect_at(app.cx);let at=Point::new(body.x+70.0,body.center().y);let scale=app.gfx.scale();
-                app.handle_island(WM_MOUSEMOVE,WPARAM(0),point(at,scale),&mut deferred);
-                app.handle_island(WM_LBUTTONDOWN,WPARAM(0),point(at,scale),&mut deferred);
-                assert!(app.expanded);assert_eq!(app.st.page,PageKind::Ai);assert_eq!(app.st.ai.current.id,1,"the notice opens the completed chat");assert!(app.st.ai.ready_reply.is_none());
-                app.handle_island(WM_LBUTTONUP,WPARAM(0),point(at,scale),&mut deferred);app.st.cmds.clear();app.frame(&mut deferred,None);
-                assert_eq!(app.st.page,PageKind::Ai);assert!(!app.fullscreen_hides(app.st.now),"the explicitly opened reply remains visible");
-                app.st.settings.ai.keep_open=false;
-                app.search_lost_activation(helper);assert!(!app.expanded,"outside activation closes the unpinned AI surface after reading its reply");
-                app.fullscreen_on=false;app.apply_fullscreen(app.st.now);app.st.cmds.clear();
-                if activity==0 {
-                    let popup=crate::ai_window::AiWindow::new().unwrap();let popup_hwnd=popup.hwnd;
-                    app.ai_window=Some(popup);app.st.ai.full_open=true;app.hovering=false;app.input.mouse=None;
-                    app.handle_ai_window(popup_hwnd,WM_CLOSE,WPARAM(0),LPARAM(0));app.st.cmds.clear();app.on_event(AppEvent::Foreground);app.on_timer(TIMER_COLLAPSE);
-                    app.frame(&mut deferred,None);assert!(!app.expanded&&app.ai_window.is_none(),"closing the mini window does not reopen the island");
-                    app.collapse();
-                }
-            }
-        }
-        clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
-    #[test]#[ignore="requires a Windows desktop"]
-    fn markdown_hover_actions_ctrl_shortcut_and_browser_sized_workspace(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
-        for (index,theme)in [Theme::Classic,Theme::Pill].into_iter().enumerate(){
-            clock::hold(Some(800.0+index as f64*20.0));let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.ai.current.messages[1].text=crate::ai_window::markdown_fixture().into();app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);app.st.settings.theme=theme;app.st.page=PageKind::Ai;app.st.pinned=true;app.st.notice=None;app.expanded=true;app.mode=Mode::Expanded(PageKind::Ai);app.hovering=true;app.input.mouse=None;app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
-            assert!(!app.hits.iter().any(|h|h.id==wid("ai.copy.1")),"message actions stay hidden without hover");
-            let body=app.island.body_rect_at(app.cx);assert!((body.w-crate::search::WIDTH).abs()<1.0&&body.h>400.0,"AI uses browser geometry");
-            assert!(!app.hits.iter().any(|h|h.id==wid("ai.resize-grip")),"old compact-panel grip is removed");
-            let area=body.inset(20.0,16.0);app.input.mouse=Some(Point::new(area.x+110.0,area.y+145.0));app.frame(&mut deferred,None);
-            app.st.ai.scroll=f32::MAX;app.frame(&mut deferred,None);
-            assert!(app.hits.iter().any(|h|h.id==wid("ai.copy.1")&&h.rect.w<=34.0));assert!(app.hits.iter().any(|h|h.id==wid("ai.markdown.1")));
-            app.st.cmds.clear();
-            app.st.pinned=false;app.collapse();app.mode=Mode::Idle;app.st.page=PageKind::Media;app.st.media=None;app.st.notice=None;app.st.hud=None;app.st.settings.idle_style=IdleStyle::Clock;app.st.settings.open_on_hover=false;app.island.snap(app.geom_for(&Mode::Idle));app.hovering=true;app.input.ctrl=false;app.input.mouse=Some(app.island.body_rect_at(app.cx).center());app.frame(&mut deferred,None);app.island.snap(app.geom_for(&app.mode));app.input.mouse=Some(app.island.body_rect_at(app.cx).center());app.frame(&mut deferred,None);
-            assert!(!app.hits.iter().any(|h|h.id==wid("ai.shortcut")));assert_eq!(app.st.ai.canvas_height,240.0);assert!(app.ai_ctrl_watch.is_some());
-            app.locked=true;app.frame(&mut deferred,None);assert!(app.ai_ctrl_watch.is_none());app.locked=false;app.frame(&mut deferred,None);assert!(app.ai_ctrl_watch.is_some());
-            app.input.ctrl=true;app.frame(&mut deferred,None);assert!(app.hits.iter().any(|h|h.id==wid("ai.shortcut")),"Ctrl+hover reveals Ask AI");
-            // Releasing Ctrl before a queued click cannot activate a stale shortcut hit.
-            app.input.ctrl=false;let p=app.island.body_rect_at(app.cx).center();let lp=LPARAM((((p.y*app.gfx.scale()).round() as u32 as usize)<<16 | (p.x*app.gfx.scale()).round() as u16 as usize) as isize);app.handle_island(WM_LBUTTONDOWN,WPARAM(0),lp,&mut deferred);assert_eq!(app.st.page,PageKind::Media);assert!(app.expanded);assert!(app.ai_ctrl_watch.is_none());app.handle_island(WM_LBUTTONUP,WPARAM(0),lp,&mut deferred);app.collapse();app.hovering=false;app.ai_ctrl_watch=None;
-        }
-        clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
 
-    #[test]#[ignore="requires a Windows desktop"]
-    fn companion_renders_in_both_themes_and_quietly_notifies_over_fullscreen(){
-        unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
-        window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;app.layout_surface();let mut deferred=vec![];
-        for (i,theme)in [Theme::Classic,Theme::Pill].into_iter().enumerate(){let base=500.0+i as f64*20.0;clock::hold(Some(base));let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);app.st.settings.theme=theme;app.st.page=PageKind::Ai;app.st.aside=false;app.st.notice=None;app.expanded=true;app.st.pinned=true;app.mode=Mode::Expanded(PageKind::Ai);app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
-            assert!(app.hits.iter().any(|h|h.id==wid("ai.prompt")));assert!(!app.hits.iter().any(|h|h.id==wid("ai.send")),"empty composer disables Send");
-            if let Some(root)=std::env::var_os("LUMO_AI_QA"){let root=std::path::PathBuf::from(root);std::fs::create_dir_all(&root).unwrap();let(w,h,pixels,_)=app.selftest_capture();crate::png::save_rgba(&root.join(format!("compact-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();}
-            app.st.ai.model_menu=true;app.frame(&mut deferred,None);let model=app.hits.iter().find(|h|h.id==crate::ui::wid_n("ai.model",0)).unwrap().rect;app.input.mouse=Some(model.center());app.frame(&mut deferred,None);assert_eq!(pages::ai::next_wake(&app.st),Some(app.st.now+1.0));clock::hold(Some(base+1.1));app.frame(&mut deferred,None);assert!(pages::ai::next_wake(&app.st).is_none());app.st.ai.model_menu=false;
-            app.st.ai.model_menu=true;app.st.ai.attach_menu=true;app.collapse();assert!(!app.st.ai.model_menu && !app.st.ai.attach_menu,"closing the island dismisses transient popovers");app.expand();app.island.snap(app.geom_for(&Mode::Expanded(PageKind::Ai)));app.frame(&mut deferred,None);assert!(!app.st.ai.model_menu,"reopening returns to chat");
-            app.st.ai.attaching=true;app.st.pinned=false;app.hovering=false;assert!(!app.free_to_collapse(),"a live file picker holds its owning island open");app.st.ai.attaching=false;app.st.pinned=true;
-            app.input.clicked=Some((wid("ai.plus"),MouseButton::Left));app.frame(&mut deferred,None);assert!(app.st.ai.attach_menu);
-            if let Some(root)=std::env::var_os("LUMO_AI_QA"){let(w,h,pixels,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(root).join(format!("compact-attachments-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();}
-            app.st.ai.close_popovers();
-            app.st.ai.models[0].reasoning=lumo_core::ai_reasoning::Reasoning::parse(&serde_json::json!({"reasoning":{"supported_efforts":["low","medium","high"],"default_effort":"medium"}})).unwrap();
-            app.input.clicked=Some((wid("ai.models"),MouseButton::Left));app.frame(&mut deferred,None);
-            app.frame(&mut deferred,None);
-            assert!(app.st.ai.model_menu && !app.st.ai.reasoning_menu);
-            let picker=app.hits.iter().find(|h|h.id==wid("ai.model-surface")).unwrap().rect;
-            assert!(picker.y>=app.island.body_rect_at(app.cx).y&&picker.bottom()<=app.island.body_rect_at(app.cx).bottom(),"the model picker stays inside the workspace");
-            assert!(picker.h>=240.0 && picker.w>=400.0,"the picker must have room to browse");
-            assert!(app.hit_mask().contains(picker.center()),"the entire detached picker receives input");
-            assert!(!app.hit_mask().contains(Point::new(app.island.body_rect_at(app.cx).right()+40.0,picker.center().y)),"desktop beyond the workspace stays click-through");
-            if let Some(root)=std::env::var_os("LUMO_AI_QA"){let(w,h,pixels,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(root).join(format!("compact-models-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();}
-            app.input.clicked=Some((crate::ui::wid_n("ai.model",0),MouseButton::Left));app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-            assert!(app.st.ai.model_menu && app.st.ai.reasoning_menu,"a starred model opens its effort controls below compact chat");
-            assert!(app.hits.iter().any(|h|h.id==wid("ai.effort-slider")),"reselecting the active model restores the original effort slider");
-            if let Some(root)=std::env::var_os("LUMO_AI_QA"){let(w,h,pixels,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(root).join(format!("compact-effort-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();}
-            app.input.clicked=Some((wid("ai.effort-model"),MouseButton::Left));app.frame(&mut deferred,None);app.frame(&mut deferred,None);
-            assert!(app.st.ai.model_menu && !app.st.ai.reasoning_menu);
-            let point=|p:Point,s:f32|LPARAM(((((p.y*s).round() as u16) as usize)<<16 | (p.x*s).round() as u16 as usize) as isize);
-            app.st.pinned=false;app.blur_text();app.ai_resize_hold=None;
-            app.handle_island(WM_MOUSELEAVE,WPARAM(0),LPARAM(0),&mut deferred);
-            let bridge=Point::new(picker.center().x,picker.y-4.0);
-            app.handle_island(WM_MOUSEMOVE,WPARAM(0),point(bridge,app.gfx.scale()),&mut deferred);
-            app.frame(&mut deferred,None);
-            assert!(app.expanded && app.hovering,"moving across the picker gap must not collapse chat");
-            app.focus_text();app.input.clicked=Some((wid("ai.model-filters"),MouseButton::Left));app.frame(&mut deferred,None);assert!(app.text_focus,"opening model filters must not blur the workspace window");
-            assert!(app.st.ai.model_filters_open);
-            assert!([1,2,4,8].into_iter().all(|mask|app.hits.iter().any(|h|h.id==crate::ui::wid_n("ai.model-filter",mask))));
-            if let Some(root)=std::env::var_os("LUMO_AI_QA"){let(w,h,pixels,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(root).join(format!("compact-filters-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&pixels)).unwrap();}
-            let draft="Keep this unfinished message";app.st.ai.draft=draft.into();app.frame(&mut deferred,None);
-            let send=app.hits.iter().find(|h|h.id==wid("ai.send")).unwrap().rect.center();
-            let lp=point(send,app.gfx.scale());
-            app.handle_island(WM_LBUTTONDOWN,WPARAM(0),lp,&mut deferred);app.frame(&mut deferred,None);
-            assert!(!app.st.ai.model_menu && app.expanded && app.input.pressed_id.is_none(),"clicking chat dismisses the picker and consumes the press");
-            assert!(app.text_focus&&app.input.focused==Some(wid("ai.prompt")),"dismissal returns to the composer without activating another app");
-            app.handle_island(WM_LBUTTONUP,WPARAM(0),lp,&mut deferred);app.frame(&mut deferred,None);
-            assert_eq!(app.st.ai.draft,draft,"dismissing above Send must never submit the message");
-            app.st.pinned=true;app.st.ai.model_menu=true;app.frame(&mut deferred,None);
-            app.handle_island(WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(0),&mut deferred);assert!(app.expanded && !app.st.ai.model_menu,"Escape dismisses the picker without closing chat");
-            let popup=crate::ai_window::AiWindow::new().unwrap();let popup_hwnd=popup.hwnd;app.ai_window=Some(popup);app.st.ai.full_open=true;app.st.ai.model_menu=true;
-            app.handle_ai_window(popup_hwnd,WM_KEYDOWN,WPARAM(VK_ESCAPE.0 as usize),LPARAM(0));assert!(app.ai_window.is_some() && !app.st.ai.model_menu,"Escape keeps the full chat open");app.ai_window=None;app.st.ai.full_open=false;
-            app.st.ai.busy=true;app.st.ai.request=8;app.st.ai.running_chat=1;app.expanded=false;app.st.pinned=false;app.fullscreen_on=true;app.st.settings.hide_in_fullscreen=true;app.st.notice=None;assert!(app.fullscreen_hides(app.st.now));app.on_event(AppEvent::Ai(crate::ai::Event::Reply{request:8,chat:1,result:Ok(lumo_core::ai::Message{role:"assistant".into(),text:"Ready".into(),..Default::default()}),images:vec![],unavailable:None}));assert!(!app.fullscreen_hides(app.st.now));assert!(!app.st.cmds.iter().any(|c|matches!(c,Command::Play(_))));app.widgets_open=true;assert!(app.fullscreen_hides(app.st.now));app.widgets_open=false;clock::hold(Some(base+10.0));app.st.now=base+10.0;app.tick();assert!(!app.fullscreen_hides(app.st.now));crate::ai::clear_ready(&mut app.st);assert!(app.fullscreen_hides(app.st.now));app.fullscreen_on=false;app.apply_fullscreen(app.st.now);
-            // Do not execute fixture persistence commands against the user's profile.
-            app.st.cmds.clear();
-        }
-        clock::hold(None);app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
-    }
 }

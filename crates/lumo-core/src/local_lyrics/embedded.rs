@@ -2,7 +2,7 @@
 //! ID3: id3.org/id3v2.3.0 and id3v2.4.0-structure; FLAC: RFC 9639;
 //! Ogg comments: xiph.org/vorbis/doc/v-comment.html (also OpusTags).
 use super::{invalid, MAX_FILE_BYTES};
-use crate::lrc::{parse_lrc, LyricLine, Lyrics};
+use crate::lrc::{parse_lrc, LyricLine, LyricWord, Lyrics};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -122,14 +122,40 @@ fn id3_lyrics(id: &[u8], mut body: &[u8]) -> Option<Lyrics> {
     let newline=parts.iter().any(|(_,s)|s.contains(['\r','\n']));
     let mut lines:Vec<LyricLine>=Vec::new();
     for (time,text) in parts {
-        if !newline {if !text.trim().is_empty() {lines.push(LyricLine{time_s:time,text});} continue;}
+        if !newline {
+            if !text.trim().is_empty() {
+                let mut l = LyricLine::simple(time, text);
+                let end = l.text.trim_end().len();
+                if end > 0 { l.words.push(LyricWord { start_s: time, end_s: time, byte_start: 0, byte_end: end }); }
+                lines.push(l);
+            }
+            continue;
+        }
         for (i,part) in text.replace("\r\n","\n").replace('\r',"\n").split('\n').enumerate() {
-            if i>0 || lines.is_empty() {lines.push(LyricLine{time_s:time,text:String::new()});}
-            lines.last_mut()?.text.push_str(part);
+            if i>0 || lines.is_empty() {lines.push(LyricLine::simple(time,String::new()));}
+            if let Some(last) = lines.last_mut() {
+                let bs = last.text.len();
+                last.text.push_str(part);
+                let be = last.text.trim_end().len();
+                if be > bs {
+                    last.words.push(LyricWord { start_s: time, end_s: time, byte_start: bs, byte_end: be });
+                }
+            }
         }
     }
     lines.retain(|l|!l.text.trim().is_empty());
     lines.sort_by(|a,b|a.time_s.total_cmp(&b.time_s));
+    let len = lines.len();
+    for i in 0..len {
+        let next_line = lines.get(i + 1).map(|l| l.time_s);
+        let line = &mut lines[i];
+        let wlen = line.words.len();
+        for wi in 0..wlen {
+            let next_w = line.words.get(wi + 1).map(|w| w.start_s);
+            let w = &mut line.words[wi];
+            w.end_s = next_w.or(next_line).unwrap_or(w.start_s + 0.5).max(w.start_s + 0.05);
+        }
+    }
     (!lines.is_empty()).then_some(Lyrics{lines,synced:true})
 }
 

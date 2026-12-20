@@ -26,13 +26,10 @@ pub const GROUPS: &[(&str, &[(&str, &str)])] = &[
         ("Escape", "Cancel address editing first; otherwise close the workspace"),
         ("Ctrl + A / C / X / V", "Select all / copy / cut / paste in the address field"),
     ]),
-    ("AI companion: local provider chat", &[
-        ("Enter / Shift + Enter", "Send a prompt / insert a new line"),
-        ("Ctrl + N / Ctrl + Shift + N", "Start a new chat / temporary chat"),
-        ("Ctrl + H", "Open local chat history"),
-        ("Ctrl + K", "Open the model picker"),
-        ("Ctrl + V", "Paste text or a supported attachment"),
-        ("AI websites", "Their own shortcuts apply inside the webpage"),
+    ("AI companion", &[
+        ("Site picker", "Switch between ChatGPT, Gemini, Claude and Muse"),
+        ("Escape", "Close the detached AI window"),
+        ("AI websites", "Each website's own shortcuts apply inside the page"),
     ]),
     ("Other controls", &[
         ("Alt + Shift + S", "Pause or resume Script reading, when available"),

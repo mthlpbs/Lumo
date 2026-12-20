@@ -2,7 +2,6 @@
 //! [`EventSink`]; a failing service is logged and skipped, never fatal.
 
 pub mod addons;
-pub mod ai;
 pub mod ai_shortcut;
 pub mod wheel_input;
 pub mod workspace_dismiss;
@@ -132,6 +131,8 @@ impl Services {
             f.on_taskbar_created();
         }
     }
+
+    pub fn eye_break(&self, starting:bool){if let Some(m)=&self.media{m.eye_break(starting);}}
 
     pub fn media_cmd(&self, c: MediaCmd) {
         if let Some(m) = &self.media {

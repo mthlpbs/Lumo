@@ -115,6 +115,7 @@ impl Engine {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     App,
+    WebApp,
     Settings,
     Service,
     PowerToys,
@@ -294,6 +295,7 @@ impl WindowsSetting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     App(Application),
+    WebApp { id: String, url: String },
     Windows(WindowsSetting),
     Web { query: String, url: String },
     Service(Service),
@@ -322,7 +324,8 @@ pub struct Entry {
 }
 impl Entry {
     pub fn is_browser(&self) -> bool { self.id == BROWSER_ID && matches!(&self.target, Target::Web{url,..} if url == BROWSER_URL) }
-    pub fn pinnable(&self) -> bool { self.is_browser() || matches!(self.target, Target::App(_)) }
+    pub fn is_web_app(&self) -> bool { matches!(self.target, Target::WebApp { .. }) }
+    pub fn pinnable(&self) -> bool { self.is_browser() || self.is_web_app() || matches!(self.target, Target::App(_)) }
     pub fn new(
         id: String,
         title: String,
@@ -343,9 +346,10 @@ impl Entry {
         }
     }
     pub fn enabled(&self, cfg: &Config) -> bool {
-        if self.is_browser() { return cfg.web; }
+        if self.is_browser() || self.is_web_app() { return cfg.web; }
         match self.group {
             Group::App => cfg.apps,
+            Group::WebApp => cfg.web,
             Group::Settings => cfg.settings,
             Group::Service => cfg.services,
             Group::PowerToys => cfg.powertoys,
@@ -381,11 +385,11 @@ pub fn move_pin(pins: &mut Vec<String>, source: &str, target: &str) -> bool {
     if from == to { return false; }
     let id = pins.remove(from); pins.insert(to, id); true
 }
-/// Pins first in saved order, then newest applications without duplicates.
-pub fn launch_strip(entries: &[Entry], cfg: &Config, usage: &BTreeMap<String, Usage>, pins: &[String]) -> Vec<usize> {
-    let mut out: Vec<usize> = pins.iter().filter_map(|id| entries.iter().position(|e| e.id == *id && e.pinnable() && e.enabled(cfg))).collect();
-    out.extend(recent_without_pins(entries,cfg,usage,pins));
-    out
+/// Pinned apps and installed Web Apps only, in saved order.
+pub fn launch_strip(entries: &[Entry], cfg: &Config, _usage: &BTreeMap<String, Usage>, pins: &[String]) -> Vec<usize> {
+    pins.iter()
+        .filter_map(|id| entries.iter().position(|e| e.id == *id && e.pinnable() && e.enabled(cfg)))
+        .collect()
 }
 fn normalize(s: &str) -> String {
     s.to_lowercase()
@@ -574,10 +578,10 @@ mod tests {
         let entries=vec![browser_entry(),a.clone(),b.clone(),entry("Setting")];let cfg=Config{web:true,..Default::default()};
         let usage=BTreeMap::from([("A".into(),Usage{count:9,last:100}),("B".into(),Usage{count:1,last:200})]);
         let mut pins=default_pins();assert!(set_pinned(&mut pins,&a,true));assert!(!set_pinned(&mut pins,&entries[3],true));
-        assert_eq!(launch_strip(&entries,&cfg,&usage,&pins),[0,1,2]);assert!(!set_pinned(&mut pins,&a,true));
-        assert!(move_pin(&mut pins,"A",BROWSER_ID));assert_eq!(launch_strip(&entries,&cfg,&usage,&pins),[1,0,2]);
+        assert_eq!(launch_strip(&entries,&cfg,&usage,&pins),[0,1]);assert!(!set_pinned(&mut pins,&a,true));
+        assert!(move_pin(&mut pins,"A",BROWSER_ID));assert_eq!(launch_strip(&entries,&cfg,&usage,&pins),[1,0]);
         let store=crate::store::Store{search_pins:pins.clone(),..Default::default()};let restored:crate::store::Store=serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();assert_eq!(restored.search_pins,pins);
-        assert!(set_pinned(&mut pins,&a,false));assert_eq!(launch_strip(&entries,&cfg,&usage,&pins),[0,2,1]);
+        assert!(set_pinned(&mut pins,&a,false));assert_eq!(launch_strip(&entries,&cfg,&usage,&pins),[0]);
         assert_eq!(launch_strip(&entries,&Config{apps:false,..cfg.clone()},&usage,&pins),[0]);
         let matches=ranked_with_pins(&entries,"A",None,&cfg,&pins);assert!(!matches.contains(&0),"pins must still match the typed query");
         pins.extend(["".into(),BROWSER_ID.into(),"file:old".into()]);sanitize_pins(&mut pins);assert_eq!(pins,default_pins());

@@ -107,6 +107,12 @@ pub fn search_icons(items:Vec<(String,lumo_core::search::Target)>,cancel:&std::s
     let _com=ComInit::new(COINIT_APARTMENTTHREADED);
     let Ok(factory)=wic_factory()else{return items.into_iter().map(|(id,_)|(id,None)).collect();};
     items.into_iter().take(16).take_while(|_|!cancel.load(std::sync::atomic::Ordering::Relaxed)).map(|(id,target)|{
+        if let lumo_core::search::Target::WebApp { id: app_id, .. } = &target {
+            let safe = lumo_core::web_apps::sanitize_id(app_id);
+            let path = crate::paths::web_apps_icons_dir().join(format!("{safe}.png"));
+            let image = std::fs::read(path).ok().and_then(|bytes| decode_site_icon(&bytes).ok());
+            return (id, image);
+        }
         let image=unsafe{(||->WinResult<Image>{
             use windows::{core::PCWSTR,Win32::{Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,UI::{Controls::{IImageList,ILD_TRANSPARENT},Shell::{SHGetFileInfoW,SHGetImageList,SHFILEINFOW,SHGFI_PIDL,SHGFI_SYSICONINDEX,SHIL_EXTRALARGE,SHCreateItemFromIDList},WindowsAndMessaging::{DestroyIcon,HICON}}}};
             let path_item:Option<windows::Win32::UI::Shell::IShellItem>=match &target {
@@ -202,6 +208,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// downscaled so the longest side is at most `max_px`.
 // Called by the media service (album art); may be unused in partial builds.
 #[allow(dead_code)]
+// Sharpen small premultiplied favicons once at decode time. Preserve the
+// alpha edge and clamp colour channels to avoid dark fringes on glass.
+pub fn decode_site_icon(bytes:&[u8])->Result<Image,String>{
+    let img=decode_bytes(bytes,96)?;
+    let (w,h)=(img.width as usize,img.height as usize);
+    if w>=48 || w<3 || h<3{return Ok(img);}
+    let src=&img.pixels;
+    let mut out=src.clone();
+    for y in 1..h-1 {for x in 1..w-1 {
+        let i=(y*w+x)*4;
+        for k in [3,0,1,2] {
+            let j=i+k;
+            let sum=[j-4,j+4,j-w*4,j+w*4].iter().map(|&n|src[n] as i32).sum::<i32>();
+            let value=src[j] as i32;
+            out[j]=(value+(4*value-sum)/5).clamp(0,if k==3{255}else{out[i+3] as i32}) as u8;
+        }
+    }}
+    Ok(ImageData::new(img.width,img.height,out))
+}
+
 pub fn decode_bytes(bytes: &[u8], max_px: u32) -> Result<crate::gfx::Image, String> {
     if bytes.is_empty() {
         return Err("no image data".into());

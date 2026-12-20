@@ -81,6 +81,9 @@ pub enum Icon {
     Sliders,
     Filter,
     VsCode,
+    Bell,
+    RestoreSize,
+    Eye,
     Eyedropper,
     Open,
     Phone,
@@ -101,6 +104,28 @@ pub enum Icon {
     Upload,
     /// Record (Lumo Recorder): a dot that fits inside `Circle`.
     Record,
+    /// Device switcher (monitor + phone silhouette).
+    Devices,
+    /// Desktop monitor.
+    Desktop,
+    /// Tablet silhouette.
+    Tablet,
+    /// Install website as a standalone web app.
+    InstallApp,
+    /// Toggle browser pinned-sites sidebar.
+    Sidebar,
+    /// Navigate browser home.
+    Home,
+    /// HTTPS padlock.
+    Lock,
+    /// Unfilled star (pin site).
+    StarOutline,
+    /// Overflow menu dots.
+    More,
+    /// Maximize window outline.
+    Maximize,
+    /// Magnifying glass with plus.
+    ZoomIn,
 }
 
 pub struct Part {
@@ -260,6 +285,9 @@ pub fn parts(icon: Icon) -> &'static [Part] {
         Undo => p![s("M9 14L4.5 9.5 9 5"), s("M4.5 9.5H14a5.5 5.5 0 0 1 0 11h-3")],
         Reset => p![s("M4 12a8 8 0 1 0 2.4-5.7"), s("M4 4v4.5h4.5")],
         VsCode => p![s("M16 3L22 6V18L16 21V3ZM16 5L5 15L2 12L5 9L16 19")],
+        Bell => p![s("M5 10a7 7 0 0 1 14 0v4l2 3H3l2-3zM10 20q2 2 4 0")],
+        RestoreSize => p![s("M4 8h12v12H4zM8 8V4h12v12h-4")],
+        Eye => p![s("M2 12Q12 -3 22 12Q12 27 2 12Z"),s("M9 12a3 3 0 1 0 6 0a3 3 0 1 0-6 0")],
         Eyedropper => p![s("M14 4L20 10M12 6L18 12M15 5L18 2L22 6L19 9M14 8L4 18L3 22L7 21L17 11")],
         Filter => p![s("M3 5H21L14 13V19L10 21V13Z")],
         Sliders => p![
@@ -287,6 +315,52 @@ pub fn parts(icon: Icon) -> &'static [Part] {
         Stop => p![f("M8.2 6.5h7.6a1.7 1.7 0 0 1 1.7 1.7v7.6a1.7 1.7 0 0 1-1.7 1.7H8.2a1.7 1.7 0 0 1-1.7-1.7V8.2a1.7 1.7 0 0 1 1.7-1.7z")],
         Record => p![f("M6.5 12a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0-11 0z")],
         Download => p![s("M12 4v10.5"), s("M7.5 10L12 14.5 16.5 10"), s("M4.5 16v2.5A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5V16")],
+        Devices => p![
+            s("M3 5.5A1.5 1.5 0 0 1 4.5 4h11A1.5 1.5 0 0 1 17 5.5V9"),
+            s("M3 5.5v8A1.5 1.5 0 0 0 4.5 15H12"),
+            s("M6 19h6M9 15v4"),
+            s("M15 11.5A1.5 1.5 0 0 1 16.5 10h3A1.5 1.5 0 0 1 21 11.5v7A1.5 1.5 0 0 1 19.5 20h-3A1.5 1.5 0 0 1 15 18.5z"),
+            s("M17.5 17.5h1"),
+        ],
+        Desktop => p![
+            s("M3 5.5A1.5 1.5 0 0 1 4.5 4h15A1.5 1.5 0 0 1 21 5.5v9A1.5 1.5 0 0 1 19.5 16h-15A1.5 1.5 0 0 1 3 14.5z"),
+            s("M8 20h8M12 16v4"),
+        ],
+        Tablet => p![
+            s("M5 3.5A1.5 1.5 0 0 1 6.5 2h11A1.5 1.5 0 0 1 19 3.5v17a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 20.5z"),
+            s("M11 18.5h2"),
+        ],
+        InstallApp => p![
+            s("M8 4H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-4"),
+            s("M12 2v11M8 9l4 4 4-4M8 22h8M12 18v4"),
+        ],
+        Sidebar => p![
+            s("M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5z"),
+            s("M9 4v16"),
+        ],
+        Home => p![
+            s("M4 10.5L12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-4.5v-5.5h-4v5.5H5.5A1.5 1.5 0 0 1 4 19z"),
+        ],
+        Lock => p![
+            s("M6.5 11h11A1.5 1.5 0 0 1 19 12.5v6A1.5 1.5 0 0 1 17.5 20h-11A1.5 1.5 0 0 1 5 18.5v-6A1.5 1.5 0 0 1 6.5 11z"),
+            s("M8.5 11V8a3.5 3.5 0 0 1 7 0v3"),
+        ],
+        StarOutline => p![
+            s("M12 3.2l2.6 5.3 5.9.85-4.25 4.15 1 5.85L12 16.6l-5.25 2.75 1-5.85L3.5 9.35l5.9-.85z"),
+        ],
+        More => p![
+            f("M5 12a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0"),
+            f("M10.7 12a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0"),
+            f("M16.4 12a1.3 1.3 0 1 0 2.6 0a1.3 1.3 0 1 0-2.6 0"),
+        ],
+        Maximize => p![
+            s("M5.5 5.5h13a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 17V7a1.5 1.5 0 0 1 1.5-1.5z"),
+        ],
+        ZoomIn => p![
+            s("M16.5 10.5a6 6 0 1 1-12 0a6 6 0 1 1 12 0"),
+            s("M15 15l5 5"),
+            s("M10.5 8v5M8 10.5h5"),
+        ],
     }
 }
 
@@ -304,6 +378,8 @@ mod tests {
         Icon::Sliders, Icon::Filter, Icon::VsCode, Icon::Eyedropper, Icon::Open, Icon::Phone,
         Icon::Gear,
         Icon::Gauge, Icon::App, Icon::Windows, Icon::Moon, Icon::Stop, Icon::Script, Icon::Record, Icon::Download,Icon::Gpu,Icon::Upload,
+        Icon::Devices, Icon::Desktop, Icon::Tablet, Icon::InstallApp,
+        Icon::Sidebar, Icon::Home, Icon::Lock, Icon::StarOutline, Icon::More, Icon::Maximize, Icon::ZoomIn,
     ];
 
     #[test]

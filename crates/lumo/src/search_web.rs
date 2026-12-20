@@ -24,6 +24,8 @@ use windows::{
     },
 };
 
+#[path="web_notifications.rs"]
+mod web_notifications;
 pub const CHANGED: u32 = WM_APP + 92;
 pub const CLOSE: u32 = WM_APP + 93;
 pub const SWIPE: u32 = WM_APP + 94;
@@ -95,7 +97,83 @@ fn loader() -> Result<Create, String> {
         >(proc))
     }
 }
+struct Permission {
+    origin:String,
+    request:Option<(ICoreWebView2PermissionRequestedEventArgs,ICoreWebView2Deferral)>,
+}
+impl Permission {
+    fn finish(mut self,choice:Option<bool>){
+        if let Some((args,defer))=self.request.take(){unsafe{
+            if let Ok(v)=args.cast::<ICoreWebView2PermissionRequestedEventArgs3>(){let _=v.SetSavesInProfile(choice.is_some());}
+            let _=args.SetState(if choice==Some(true){COREWEBVIEW2_PERMISSION_STATE_ALLOW}else{COREWEBVIEW2_PERMISSION_STATE_DENY});
+            let _=defer.Complete();
+        }}
+    }
+}
+fn site_origin(url:&str)->Option<String>{
+    let origin=lumo_core::web_apps::origin_of(url)?;
+    (web_url(&origin) && !origin.contains('@') && origin.len()<=256 && origin.is_ascii()).then_some(origin)
+}
+
+fn reset_denied_notifications_on_web(web: &ICoreWebView2) {
+    let Ok(profile4) = (unsafe {
+        web.cast::<ICoreWebView2_13>()
+            .and_then(|v| v.Profile())
+            .and_then(|v| v.cast::<ICoreWebView2Profile4>())
+    }) else {
+        return;
+    };
+    let profile_cb = profile4.clone();
+    let handler = webview2_com::GetNonDefaultPermissionSettingsCompletedHandler::create(Box::new(
+        move |hr, list| {
+            if hr.is_err() {
+                return Ok(());
+            }
+            let Some(list) = list else {
+                return Ok(());
+            };
+            unsafe {
+                let mut count = 0u32;
+                if list.Count(&mut count).is_ok() {
+                    for i in 0..count {
+                        let Ok(item) = list.GetValueAtIndex(i) else { continue };
+                        let mut kind = COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                        let mut state = COREWEBVIEW2_PERMISSION_STATE_DEFAULT;
+                        if item.PermissionKind(&mut kind).is_ok()
+                            && item.PermissionState(&mut state).is_ok()
+                            && kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                            && state == COREWEBVIEW2_PERMISSION_STATE_DENY
+                        {
+                            let mut origin = PWSTR::null();
+                            if item.PermissionOrigin(&mut origin).is_ok() {
+                                let origin = take_string(origin);
+                                if !origin.is_empty() {
+                                    let noop = webview2_com::SetPermissionStateCompletedHandler::create(
+                                        Box::new(|_| Ok(())),
+                                    );
+                                    let _ = profile_cb.SetPermissionState(
+                                        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+                                        &HSTRING::from(origin),
+                                        COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+                                        &noop,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    ));
+    unsafe {
+        let _ = profile4.GetNonDefaultPermissionSettings(&handler);
+    }
+}
+
 struct State {
+    permission:Option<Permission>,
+    permission_prompted: bool,
     owner: HWND,
     parent: HWND,
     host: HWND,
@@ -106,7 +184,7 @@ struct State {
     bounds: Option<RECT>,
     viewport:(i32,i32),
     cover_top:i32,
-    overlays:Vec<RECT>,
+    overlays:Vec<(RECT,f32)>,
     clip_radius:f32,
     site_events:Vec<crate::ai_sites::Event>,
     region_dirty:bool,
@@ -120,6 +198,16 @@ struct State {
     paused: bool,
     pause_generation: u64,
     discard: bool,
+    favicon: Option<crate::gfx::Image>,
+    alerts:bool, unread:u32,
+    favicon_png: Option<Vec<u8>>,
+    device: Option<lumo_core::web_apps::DeviceConfig>,
+    theme_color: Option<lumo_core::geom::Color>,
+    app_home_url: Option<String>,
+    external_link_request: Option<String>,
+    allow_external_once: Option<String>,
+    reset_legacy_denies: bool,
+    zoom: f64,
 }
 pub struct Browser {
     state: Rc<RefCell<State>>,
@@ -253,7 +341,244 @@ pub fn display_address(value: &str) -> String {
         format!("{scheme}://{authority}")
     }
 }
+fn read_stream_bytes(stream: &windows::Win32::System::Com::IStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+    unsafe {
+        while total < 262_144 {
+            let mut read = 0u32;
+            let hr = stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read));
+            if hr.is_err() || read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+            total += read as usize;
+        }
+    }
+    out
+}
+
+fn fetch_favicon(state: &Rc<RefCell<State>>, web: &ICoreWebView2) {
+    let Ok(web15) = web.cast::<ICoreWebView2_15>() else {
+        return;
+    };
+    let weak = Rc::downgrade(state);
+    let handler = webview2_com::GetFaviconCompletedHandler::create(Box::new(move |hr, stream| {
+        if hr.is_err() {
+            return Ok(());
+        }
+        let Some(stream) = stream else {
+            return Ok(());
+        };
+        let Some(state) = weak.upgrade() else {
+            return Ok(());
+        };
+        let bytes = read_stream_bytes(&stream);
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let img = crate::services::imaging::decode_site_icon(&bytes).ok();
+        let mut st = state.borrow_mut();
+        if !st.closed {
+            st.favicon_png = Some(bytes);
+            st.favicon = img;
+            notify(st.owner);
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = web15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler);
+    }
+}
+
+fn apply_device_to_web(web: &ICoreWebView2, device: &lumo_core::web_apps::DeviceConfig, reload: bool) {
+    unsafe {
+        let ua = device.effective_user_agent();
+        if let Ok(settings) = web.Settings() {
+            if let Ok(settings2) = settings.cast::<ICoreWebView2Settings2>() {
+                let _ = settings2.SetUserAgent(&HSTRING::from(ua));
+            }
+        }
+        let noop = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let ua_params = serde_json::json!({
+            "userAgent": ua,
+            "platform": device.platform(),
+        })
+        .to_string();
+        let _ = web.CallDevToolsProtocolMethod(&HSTRING::from("Emulation.setUserAgentOverride"), &HSTRING::from(ua_params), &noop);
+
+        let touch_params = serde_json::json!({
+            "enabled": device.mobile,
+            "maxTouchPoints": if device.mobile { 5 } else { 0 },
+        })
+        .to_string();
+        let _ = web.CallDevToolsProtocolMethod(&HSTRING::from("Emulation.setTouchEmulationEnabled"), &HSTRING::from(touch_params), &noop);
+
+        if device.mobile {
+            let metrics = serde_json::json!({
+                "width": 0,
+                "height": 0,
+                "deviceScaleFactor": 0,
+                "mobile": true,
+                "screenWidth": device.width,
+                "screenHeight": device.height,
+            })
+            .to_string();
+            let _ = web.CallDevToolsProtocolMethod(&HSTRING::from("Emulation.setDeviceMetricsOverride"), &HSTRING::from(metrics), &noop);
+        } else {
+            let _ = web.CallDevToolsProtocolMethod(&HSTRING::from("Emulation.clearDeviceMetricsOverride"), &HSTRING::from("{}"), &noop);
+        }
+        if reload {
+            let _ = web.Reload();
+        }
+    }
+}
+
 impl Browser {
+    pub fn set_owner(&self, owner: HWND) {
+        self.state.borrow_mut().owner = owner;
+    }
+    pub fn permission(&self)->Option<String>{
+        let st=self.state.borrow();
+        let p=st.permission.as_ref()?;
+        let origin=p.origin.clone();
+        let stale=!st.alerts;
+        drop(st);
+        if stale{self.decide(&origin,None);None}else{Some(origin)}
+    }
+    pub fn take_permission_prompt(&self)->Option<String>{
+        let mut st=self.state.borrow_mut();
+        if !st.alerts || st.permission_prompted {return None;}
+        let origin=st.permission.as_ref()?.origin.clone();
+        st.permission_prompted=true;
+        Some(origin)
+    }
+    pub fn reset_denied_notifications(&self){
+        let web=self.state.borrow().web.clone();
+        if let Some(web)=web{
+            reset_denied_notifications_on_web(&web);
+        } else {
+            self.state.borrow_mut().reset_legacy_denies=true;
+        }
+    }
+    pub fn ask_notifications(&self){
+        let mut st=self.state.borrow_mut();
+        if !st.alerts || st.permission.is_some(){return;}
+        if let Some(origin)=site_origin(&st.navigation.url){
+            st.permission=Some(Permission{origin,request:None});
+            st.permission_prompted=false;
+            notify(st.owner);
+        }
+    }
+    pub fn decide(&self,origin:&str,choice:Option<bool>){
+        let (p,web,owner,choice)={
+            let mut st=self.state.borrow_mut();
+            if !st.permission.as_ref().is_some_and(|p|p.origin==origin){return;}
+            let valid=st.alerts;
+            st.permission_prompted=false;
+            (st.permission.take().unwrap(),st.web.clone(),st.owner,if valid{choice}else{None})
+        };
+        if p.request.is_some(){p.finish(choice);}
+        else if let (Some(web),Some(allow))=(web,choice){
+            let weak=Rc::downgrade(&self.state);
+            let expected=origin.to_owned();
+            let done=webview2_com::SetPermissionStateCompletedHandler::create(Box::new(move |hr|{
+                if let Some(state)=weak.upgrade(){
+                    if hr.is_err(){fail(&state,"Windows could not save this site's notification permission.");}
+                    else{
+                        let reload={let st=state.borrow();st.web.clone().filter(|_|site_origin(&st.navigation.url).as_ref()==Some(&expected))};
+                        if let Some(web)=reload {unsafe{web.Reload()?;}}
+                    }
+                }
+                Ok(())
+            }));
+            let result=unsafe{web.cast::<ICoreWebView2_13>().and_then(|v|v.Profile()).and_then(|v|v.cast::<ICoreWebView2Profile4>()).and_then(|v|v.SetPermissionState(COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,&HSTRING::from(origin),if allow{COREWEBVIEW2_PERMISSION_STATE_ALLOW}else{COREWEBVIEW2_PERMISSION_STATE_DENY},&done))};
+            if result.is_err(){fail(&self.state,"Update Microsoft Edge WebView2 to change site permissions.");}
+        }
+        notify(owner);
+    }
+    pub fn alert_state(&self,enabled:bool,minimized:bool)->u32 {
+        let mut st=self.state.borrow_mut();
+        st.alerts=enabled;
+        if !minimized || !enabled{st.unread=0;}
+        st.unread
+    }
+    pub fn favicon(&self) -> Option<crate::gfx::Image> {
+        self.state.borrow().favicon.clone()
+    }
+    pub fn favicon_png(&self) -> Option<Vec<u8>> {
+        self.state.borrow().favicon_png.clone()
+    }
+    pub fn apply_device(&self, device: &lumo_core::web_apps::DeviceConfig, reload: bool) {
+        let web = {
+            let mut st = self.state.borrow_mut();
+            st.device = Some(device.clone());
+            st.web.clone()
+        };
+        if let Some(web) = web {
+            apply_device_to_web(&web, device, reload);
+        }
+    }
+    pub fn theme_color(&self) -> Option<lumo_core::geom::Color> {
+        self.state.borrow().theme_color
+    }
+    pub fn zoom(&self) -> f64 {
+        self.state.borrow().zoom
+    }
+    pub fn set_zoom(&self, factor: f64) {
+        let clamped = (factor.clamp(0.5, 2.0) * 20.0).round() / 20.0;
+        let controller = {
+            let mut st = self.state.borrow_mut();
+            st.zoom = clamped;
+            st.controller.clone()
+        };
+        if let Some(controller) = controller {
+            unsafe {
+                let _ = controller.SetZoomFactor(clamped);
+            }
+        }
+    }
+    pub fn take_external_link(&self) -> Option<String> {
+        self.state.borrow_mut().external_link_request.take()
+    }
+    pub fn navigate_external_in_app(&self, url: &str) {
+        if web_url(url) {
+            let web = {
+                let mut st = self.state.borrow_mut();
+                st.allow_external_once = Some(url.to_string());
+                st.navigation.url = url.into();
+                st.navigation.loading = true;
+                st.navigation.progress = 0.08;
+                st.stopped = false;
+                st.error.clear();
+                notify(st.owner);
+                st.web.clone()
+            };
+            if let Some(web) = web {
+                unsafe {
+                    let _ = web.Navigate(&HSTRING::from(url));
+                }
+            }
+        }
+    }
+    pub fn new_with_device(
+        owner: HWND,
+        url: &str,
+        config: &lumo_core::web::Config,
+        device: Option<lumo_core::web_apps::DeviceConfig>,
+    ) -> Result<Self, String> {
+        Self::new_with_site(owner, url, None, config, device, None)
+    }
+    pub fn new_web_app(
+        owner: HWND,
+        url: &str,
+        app_home_url: &str,
+        config: &lumo_core::web::Config,
+        device: Option<lumo_core::web_apps::DeviceConfig>,
+    ) -> Result<Self, String> {
+        Self::new_with_site(owner, url, None, config, device, Some(app_home_url.into()))
+    }
     pub fn discarded(&self) -> bool {
         self.state.borrow().discard
     }
@@ -407,12 +732,21 @@ impl Browser {
         Self::new_ai_filtered(owner,url,site,&Default::default())
     }
     pub fn new_filtered(owner:HWND,url:&str,config:&lumo_core::web::Config)->Result<Self,String>{
-        Self::new_with_site(owner,url,None,config)
+        Self::new_with_site(owner,url,None,config,None,None)
     }
     pub fn new_ai_filtered(owner:HWND,url:&str,site:crate::ai_sites::Site,config:&lumo_core::web::Config)->Result<Self,String>{
-        Self::new_with_site(owner,url,Some(site),config)
+        Self::new_with_site(owner,url,Some(site),config,None,None)
     }
-    fn new_with_site(owner: HWND, url: &str, site:Option<crate::ai_sites::Site>, config:&lumo_core::web::Config) -> Result<Self, String> {
+    pub fn new_ai_with_device(
+        owner: HWND,
+        url: &str,
+        site: crate::ai_sites::Site,
+        config: &lumo_core::web::Config,
+        device: Option<lumo_core::web_apps::DeviceConfig>,
+    ) -> Result<Self, String> {
+        Self::new_with_site(owner, url, Some(site), config, device, None)
+    }
+    fn new_with_site(owner: HWND, url: &str, site:Option<crate::ai_sites::Site>, config:&lumo_core::web::Config, device: Option<lumo_core::web_apps::DeviceConfig>, app_home_url: Option<String>) -> Result<Self, String> {
         if !web_url(url) && !(cfg!(test) && url == "about:blank") {
             return Err("This web address is not supported.".into());
         }
@@ -467,6 +801,16 @@ impl Browser {
             paused: false,
             pause_generation: 0,
             discard: false,
+            favicon: None,
+            alerts:config.alerts, unread:0,permission:None,permission_prompted:false,
+            favicon_png: None,
+            device,
+            theme_color: None,
+            app_home_url,
+            external_link_request: None,
+            allow_external_once: None,
+            reset_legacy_denies: config.reset_legacy_notification_denies,
+            zoom: 1.0,
         }));
         let ready = state.clone();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
@@ -497,9 +841,9 @@ impl Browser {
                         }
                         unsafe {
                             let _ = controller.SetIsVisible(false);
-                            // Start at real size, including profiles used by
-                            // older builds that fitted pages with zoom.
-                            let _ = controller.SetZoomFactor(1.0);
+                            // Start at the requested zoom factor (default 1.0).
+                            let zoom = complete.borrow().zoom;
+                            let _ = controller.SetZoomFactor(zoom);
                             if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
                                 let _ = c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
                                     A: 255,
@@ -522,6 +866,22 @@ impl Browser {
                                 let _ = settings.SetIsStatusBarEnabled(false);
                                 let _ = settings.SetAreDefaultScriptDialogsEnabled(site.is_some());
                             }
+                            if let Some(dev) = complete.borrow().device.clone() {
+                                apply_device_to_web(&web, &dev, false);
+                            }
+                            if let Ok(web15) = web.cast::<ICoreWebView2_15>() {
+                                let weak = Rc::downgrade(&complete);
+                                let mut fav_token = EventRegistrationToken::default();
+                                let _ = web15.add_FaviconChanged(
+                                    &webview2_com::FaviconChangedEventHandler::create(Box::new(move |web, _| {
+                                        if let (Some(state), Some(web)) = (weak.upgrade(), web) {
+                                            fetch_favicon(&state, &web);
+                                        }
+                                        Ok(())
+                                    })),
+                                    &mut fav_token,
+                                );
+                            }
                             let mut token = EventRegistrationToken::default();
                             let swipe_state=Rc::downgrade(&complete);
                             web.add_WebMessageReceived(&webview2_com::WebMessageReceivedEventHandler::create(Box::new(move|_,args|{
@@ -536,11 +896,25 @@ impl Browser {
                                                     let _=PostMessageW(st.owner,SWIPE,WPARAM((delta as u16 as usize)<<16),LPARAM(st.parent.0 as isize));
                                                 }
                                             }
+                                        } else if value["channel"]=="lumo.theme-color" && site.is_none() {
+                                            if let (Some(r),Some(g),Some(b))=(value["r"].as_u64(),value["g"].as_u64(),value["b"].as_u64()) {
+                                                if r<=255 && g<=255 && b<=255 {
+                                                    let next=Some(lumo_core::geom::Color::rgba(r as f32/255.0,g as f32/255.0,b as f32/255.0,1.0));
+                                                    let mut st=state.borrow_mut();
+                                                    if !st.closed && st.theme_color!=next {
+                                                        st.theme_color=next;
+                                                        notify(st.owner);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }Ok(())
                             })),&mut token)?;
                             web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(include_str!("web_gestures.js")),&webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_,_|Ok(()))))?;
+                            if site.is_none() {
+                                web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(include_str!("web_theme.js")),&webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_,_|Ok(()))))?;
+                            }
                             let blocking_state=Rc::downgrade(&complete);
                             web.add_WebMessageReceived(&webview2_com::WebMessageReceivedEventHandler::create(Box::new(move|web,args|{
                                 if let (Some(state),Some(web),Some(args))=(blocking_state.upgrade(),web,args){
@@ -658,9 +1032,31 @@ impl Browser {
                                                 {
                                                     args.SetCancel(true)?;
                                                 } else if let Some(state) = weak.upgrade() {
+                                                    let mut user = BOOL(0);
+                                                    let _ = args.IsUserInitiated(&mut user);
                                                     let mut st = state.borrow_mut();
                                                     if st.closed {
                                                         return Ok(());
+                                                    }
+                                                    if let Some(home) = st.app_home_url.clone() {
+                                                        if user.as_bool()
+                                                            && web_url(&uri)
+                                                            && lumo_core::web_apps::same_site(&st.navigation.url, &home)
+                                                            && !lumo_core::web_apps::same_site(&uri, &home)
+                                                            && !lumo_core::web_apps::is_auth_url(&uri)
+                                                        {
+                                                            if st.allow_external_once.as_deref() == Some(uri.as_str()) {
+                                                                st.allow_external_once = None;
+                                                            } else {
+                                                                args.SetCancel(true)?;
+                                                                st.external_link_request = Some(uri);
+                                                                notify(st.owner);
+                                                                return Ok(());
+                                                            }
+                                                        }
+                                                    }
+                                                    if lumo_core::web_apps::host_of(&uri) != lumo_core::web_apps::host_of(&st.navigation.url) {
+                                                        st.theme_color = None;
                                                     }
                                                     args.NavigationId(&mut st.navigation_id)?;
                                                     st.stopped = false;
@@ -783,8 +1179,9 @@ impl Browser {
                                 let script=web.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(site.script()),&webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|result,_|{if let Err(error)=result{crate::pwarn!("AI site reply observer unavailable: {error}");}Ok(())})));
                                 if let Err(error)=script{crate::pwarn!("AI site reply observer unavailable: {error}");}
                             }
+                            let new_win_state = Rc::downgrade(&complete);
                             let _ = web.add_NewWindowRequested(
-                                &NewWindowRequestedEventHandler::create(Box::new(|web, args| {
+                                &NewWindowRequestedEventHandler::create(Box::new(move |web, args| {
                                     if let Some(args) = args {
                                         let mut uri = PWSTR::null();
                                         {
@@ -792,6 +1189,18 @@ impl Browser {
                                             args.SetHandled(true)?;
                                             let uri = take_string(uri);
                                             if web_url(&uri) {
+                                                if let Some(state) = new_win_state.upgrade() {
+                                                    let mut st = state.borrow_mut();
+                                                    if let Some(home) = st.app_home_url.clone() {
+                                                        if !lumo_core::web_apps::same_site(&uri, &home)
+                                                            && !lumo_core::web_apps::is_auth_url(&uri)
+                                                        {
+                                                            st.external_link_request = Some(uri);
+                                                            notify(st.owner);
+                                                            return Ok(());
+                                                        }
+                                                    }
+                                                }
                                                 if let Some(web) = web {
                                                     web.Navigate(&HSTRING::from(uri))?;
                                                 }
@@ -802,10 +1211,38 @@ impl Browser {
                                 })),
                                 &mut token,
                             );
+                            if site.is_none(){
+                                web_notifications::attach(&web,&complete);
+                                if complete.borrow().reset_legacy_denies {
+                                    complete.borrow_mut().reset_legacy_denies = false;
+                                    reset_denied_notifications_on_web(&web);
+                                }
+                            }
+                            let permissions=Rc::downgrade(&complete);
                             let _ = web.add_PermissionRequested(
                                 &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                                     if let Some(args) = args {
                                         {
+                                            let mut kind=COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                                            args.PermissionKind(&mut kind)?;
+                                            if site.is_none() && kind==COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS {
+                                                let mut uri=PWSTR::null();
+                                                args.Uri(&mut uri)?;
+                                                let origin=site_origin(&take_string(uri));
+                                                if let (Some(state),Some(origin))=(permissions.upgrade(),origin) {
+                                                    let allowed={let st=state.borrow();st.alerts && !st.closed && st.permission.is_none()};
+                                                    if allowed{
+                                                        if let Ok(v)=args.cast::<ICoreWebView2PermissionRequestedEventArgs2>(){let _=v.SetHandled(true);}
+                                                        let defer=args.GetDeferral()?;
+                                                        let mut st=state.borrow_mut();
+                                                        st.permission=Some(Permission{origin,request:Some((args,defer))});
+                                                        st.permission_prompted=false;
+                                                        notify(st.owner);
+                                                        return Ok(())
+                                                    }
+                                                }
+                                                if let Ok(v)=args.cast::<ICoreWebView2PermissionRequestedEventArgs3>(){let _=v.SetSavesInProfile(false);}
+                                            }
                                             args.SetState(if site.is_some(){COREWEBVIEW2_PERMISSION_STATE_DEFAULT}else{COREWEBVIEW2_PERMISSION_STATE_DENY})?;
                                         }
                                     }
@@ -932,15 +1369,20 @@ impl Browser {
             if moved || region_dirty {
                 let width=(bounds.right-bounds.left).max(1);let height=(bounds.bottom-bounds.top).max(1);
                 let diameter = (2.0 * clip_radius * scale).round() as i32;
-                let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+                let region = if diameter==0{CreateRectRgn(0,0,width,height)}else{CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter)};
                 if cover_top>0 && !region.is_invalid(){
                     let clip=CreateRectRgn(0,cover_top.min(height),width+1,height+1);
                     if !clip.is_invalid(){let _=CombineRgn(region,region,clip,RGN_AND);let _=DeleteObject(clip);}
                 }
                 // Cover only the native overlay controls, without reducing the
                 // website's layout viewport or injecting any visual elements.
-                for overlay in &overlays{
-                    let cut=CreateRoundRectRgn(overlay.left,overlay.top,overlay.right+1,overlay.bottom+1,(28.0*scale)as i32,(28.0*scale)as i32);
+                for &(overlay, radius) in &overlays{
+                    let d = (2.0 * radius * scale).round() as i32;
+                    let cut = if d <= 0 {
+                        CreateRectRgn(overlay.left, overlay.top, overlay.right + 1, overlay.bottom + 1)
+                    } else {
+                        CreateRoundRectRgn(overlay.left, overlay.top, overlay.right + 1, overlay.bottom + 1, d, d)
+                    };
                     if !cut.is_invalid(){let _=CombineRgn(region,region,cut,RGN_DIFF);let _=DeleteObject(cut);}
                 }
                 if !region.is_invalid() && SetWindowRgn(host, region, true) == 0 {
@@ -967,7 +1409,7 @@ impl Browser {
         }
     }
     pub fn cover_top(&self,pixels:i32){let mut st=self.state.borrow_mut();let pixels=pixels.max(0);if st.cover_top!=pixels{st.cover_top=pixels;st.region_dirty=true;}}
-    pub fn overlays(&self,rects:Vec<RECT>){let mut st=self.state.borrow_mut();if st.overlays!=rects{st.overlays=rects;st.region_dirty=true;}}
+    pub fn overlays(&self,rects:Vec<(RECT,f32)>){let mut st=self.state.borrow_mut();if st.overlays!=rects{st.overlays=rects;st.region_dirty=true;}}
     pub fn clip_radius(&self,radius:f32){let mut st=self.state.borrow_mut();if st.clip_radius!=radius{st.clip_radius=radius;st.region_dirty=true;}}
     pub fn parent(&self)->HWND{self.state.borrow().parent}
     pub fn take_site_events(&self)->Vec<crate::ai_sites::Event>{std::mem::take(&mut self.state.borrow_mut().site_events)}
@@ -1000,6 +1442,8 @@ impl Browser {
 impl Drop for Browser {
     fn drop(&mut self) {
         self.hook = None;
+        let pending=self.state.borrow_mut().permission.take();
+        if let Some(p)=pending{p.finish(None);}
         let (host, controller, web) = {
             let mut st = self.state.borrow_mut();
             st.closed = true;
@@ -1070,6 +1514,38 @@ impl Drop for SwipeHook {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+    #[test]
+    #[ignore="Isolated loopback origin with the installed WebView2 runtime"]
+    fn notification_decision_reaches_site(){
+        unsafe {
+            let home=std::env::temp_dir().join(format!("Lumo-site-test-{}",std::process::id()));
+            std::fs::create_dir_all(&home).unwrap();
+            std::env::set_var("LUMO_HOME",&home);
+            windows::Win32::System::Ole::OleInitialize(None).unwrap();
+            let owner=CreateWindowExW(WINDOW_EX_STYLE(0),windows::core::w!("STATIC"),windows::core::w!("Lumo notification test"),WS_POPUP,-30000,-30000,640,480,None,None,GetModuleHandleW(None).unwrap(),None).unwrap();
+            let server=LocalServer::new();
+            let b=Browser::new_with_site(owner,"about:blank",None,&Default::default(),None,None).unwrap();
+            pump_until(||b.status().0);
+            let web=b.test_web().unwrap();
+            let url=server.url("/index.html");
+            web.Navigate(&HSTRING::from(url.clone())).unwrap();
+            pump_until(||b.navigation().url==url && !b.navigation().loading);
+            evaluate(&web,"Notification.requestPermission().then(v=>window.decision=v)");
+            pump_until(||b.permission().is_some());
+            let origin=site_origin(&url).unwrap();
+            assert_eq!(b.permission().as_ref(),Some(&origin));
+            b.decide(&origin,Some(true));
+            pump_until(||evaluate(&web,"window.decision").contains("granted"));
+            b.ask_notifications();
+            b.decide(&origin,Some(false));
+            pump_until(||evaluate(&web,"Notification.permission").contains("denied"));
+            b.ask_notifications();
+            b.decide(&origin,Some(true));
+            pump_until(||evaluate(&web,"Notification.permission").contains("granted"));
+            drop(web);drop(b);let _=DestroyWindow(owner);
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+    }
     struct LocalServer {
         address:std::net::SocketAddr,
         stop:std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1118,7 +1594,7 @@ mod tests {
             let server=LocalServer::new();
             let fixture=Rc::new(lumo_core::adblocking::Engine::from_lists(["/blocked.js$script\n/redirect.js$script,redirect=replacement.js\n##.advert\n##.late-ad\n127.0.0.1##.card:has-text(Sponsored)\n127.0.0.1##+js(fixture, true)".into()],r#"[{"name":"fixture.js","kind":"template","content":"d2luZG93Ll9fZml4dHVyZT17ezF9fTs="},{"name":"replacement.js","kind":{"mime":"application/javascript"},"content":"d2luZG93Ll9fcmVkaXJlY3RlZD10cnVlOw=="}]"#).unwrap());
             for site in [None,Some(crate::ai_sites::Site::ChatGpt)] {
-                let mut browser=Browser::new_with_site(owner,"about:blank",site,&config).unwrap();
+                let mut browser=Browser::new_with_site(owner,"about:blank",site,&config,None,None).unwrap();
                 pump_until(||browser.status().0||!browser.status().1.is_empty());assert!(browser.status().0,"{}",browser.status().1);
                 browser.place_scaled(RECT{left:0,top:0,right:640,bottom:480},true,1.0);
                 let web=browser.test_web().unwrap();
@@ -1223,7 +1699,7 @@ mod tests {
             for site in Site::ALL{
                 let mut browser=Browser::new_ai(owner,"about:blank",site).unwrap();
                 pump_until(||browser.status().0||!browser.status().1.is_empty());assert!(browser.status().0,"{}",browser.status().1);
-                browser.overlays(vec![RECT{left:440,top:8,right:632,bottom:46}]);
+                browser.overlays(vec![(RECT{left:440,top:8,right:632,bottom:46},14.0)]);
                 browser.place_scaled(RECT{left:0,top:0,right:640,bottom:480},true,1.0);
                 let region=CreateRectRgn(0,0,0,0);GetWindowRgn(browser.test_host(),region);
                 assert!(!PtInRegion(region,500,20).as_bool());assert!(PtInRegion(region,300,20).as_bool());let _=DeleteObject(region);

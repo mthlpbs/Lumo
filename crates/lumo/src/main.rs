@@ -41,6 +41,7 @@ mod events;
 mod gfx;
 #[cfg(windows)]
 mod focus_light;
+mod eyes;
 #[cfg(windows)]
 mod icons;
 #[cfg(windows)]
@@ -75,6 +76,10 @@ mod shortcut_guide;
 mod search_web;
 #[cfg(windows)]
 mod browser_window;
+#[cfg(windows)]
+mod quickball;
+#[cfg(windows)]
+mod web_chrome;
 #[cfg(windows)]
 mod search_menu;
 #[cfg(windows)]

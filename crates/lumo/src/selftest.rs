@@ -11,7 +11,7 @@ use crate::state::{
     AppState, FpsAccess, GameState, Hud, HudKind, LyricsState, LyricsStatus, MediaSession, Notice, NoticeAction, 
     PhoneAsk, PairedPhone, PhoneDrop, PhoneTransfer, PhoneView, PowerState, VolumeState,
 };
-use crate::ui::wid;
+// wid unused after API-AI selftest removal
 use lumo_core::addons::{Status as AddonStatus, CLIPBOARD_HISTORY, SCRIPT_READER};
 use lumo_core::geom::{palette, Color, Point, Rect};
 use lumo_core::lrc::{parse_lrc, Lyrics};
@@ -1439,7 +1439,7 @@ impl SelfTest {
     /// before each capture so clocks (track position, countdown) are pinned.
     fn apply(&self, app: &mut App, scene: Scene) {
         let now = clock::mono();
-        if matches!(scene,Scene::Page(PageKind::Ai)){let sample=crate::ai_window::sample_state_for_selftest();app.st.ai=sample.ai;app.st.settings.ai=sample.settings.ai;app.st.settings.set_addon("ai",true);}
+        if matches!(scene,Scene::Page(PageKind::Ai)){app.st.ai.sites.selected=Some(crate::ai_sites::Site::ChatGpt);app.st.settings.set_addon("ai",true);}
         let st = &mut app.st;
         st.settings.idle_style = match scene {
             Scene::IdleEyes => IdleStyle::Eyes,
