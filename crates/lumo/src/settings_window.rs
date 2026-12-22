@@ -34,25 +34,18 @@ pub(crate) enum Section {
     Display,
     Appearance,
     Music,
-    Ai,
     Focus,
     Eyes,
     Notifications,
-    Browser,
-    Search,
     Shortcuts,
     About,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 12] = [Self::General, Self::Display, Self::Appearance, Self::Music, Self::Ai, Self::Focus, Self::Eyes, Self::Notifications, Self::Search, Self::Browser, Self::Shortcuts, Self::About];
-    pub(crate) fn key(self)->&'static str {match self{Self::General=>"general",Self::Display=>"display",Self::Appearance=>"appearance",Self::Music=>"music",Self::Ai=>"ai",Self::Focus=>"focus",Self::Eyes=>"eyes",Self::Notifications=>"notifications",Self::Browser=>"browser",Self::Search=>"search",Self::Shortcuts=>"shortcuts",Self::About=>"about"}}
-    pub(crate) fn visible(self, ai_on: bool) -> bool { self != Self::Ai || ai_on }
+    pub(crate) const ALL: [Self; 9] = [Self::General, Self::Display, Self::Appearance, Self::Music, Self::Focus, Self::Eyes, Self::Notifications, Self::Shortcuts, Self::About];
+    pub(crate) fn key(self)->&'static str {match self{Self::General=>"general",Self::Display=>"display",Self::Appearance=>"appearance",Self::Music=>"music",Self::Focus=>"focus",Self::Eyes=>"eyes",Self::Notifications=>"notifications",Self::Shortcuts=>"shortcuts",Self::About=>"about"}}
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Ai => "AI companion",
-            Self::Browser => "Browser",
-            Self::Search => "Apps",
             Self::Shortcuts => "Shortcut guide",
             Self::General => "General", Self::Display => "Display", Self::Appearance => "Appearance",
             Self::Music => "Music & lyrics", Self::Focus => "Focus", Self::Eyes=>"Eye protector", Self::Notifications => "Notifications", Self::About => "About",
@@ -60,9 +53,6 @@ impl Section {
     }
     fn description(self) -> &'static str {
         match self {
-            Self::Ai => "Built-in AI websites and workspace controls.",
-            Self::Browser => "Web browsing and shared ad blocking.",
-            Self::Search => "Choose apps for the island launcher.",
             Self::Shortcuts => "Keyboard, touchpad and mouse controls at a glance.",
             Self::General => "Make Lumo fit your everyday routine.",
             Self::Display => "Choose where the island appears and when it stays visible.",
@@ -76,9 +66,6 @@ impl Section {
     }
     fn icon(self) -> Icon {
         match self {
-            Self::Ai => Icon::Sparkles,
-            Self::Browser => Icon::Globe,
-            Self::Search => Icon::Search,
             Self::Shortcuts => Icon::App,
             Self::General => Icon::Gear, Self::Display => Icon::App, Self::Appearance => Icon::Moon,
             Self::Music => Icon::Music, Self::Focus => Icon::Timer, Self::Eyes=>Icon::Eye, Self::Notifications => Icon::Volume, Self::About => Icon::Circle,
@@ -86,8 +73,7 @@ impl Section {
     }
     fn color(self) -> Color {
         match self {
-            Self::Ai => Color::rgba(0.3,0.55,0.9,1.0),
-            Self::Browser | Self::Search | Self::Shortcuts => Color::rgba(0.42,0.62,0.92,1.0),
+            Self::Shortcuts => Color::rgba(0.42,0.62,0.92,1.0),
             Self::General | Self::About => Color::rgba(0.52, 0.53, 0.56, 1.0),
             Self::Display => Color::rgba(0.39, 0.35, 0.9, 1.0), Self::Appearance => Color::rgba(0.62, 0.38, 0.82, 1.0),
             Self::Music => Color::rgba(0.94, 0.22, 0.4, 1.0), Self::Eyes=>Color::hex(0x199B83), Self::Focus => Color::rgba(0.96, 0.49, 0.18, 1.0),
@@ -102,7 +88,6 @@ pub struct SettingsWindow {
     input: Input,
     hits: Vec<Hit>,
     section: Section,
-    ai_on: bool,
     keyboard_focus: Option<u64>,
     raised_for_open: bool,
     horizontal_pager: lumo_core::navigation::WheelPager,
@@ -152,14 +137,13 @@ impl SettingsWindow {
                 Ok(gfx) => gfx,
                 Err(e) => { let _ = DestroyWindow(hwnd); return Err(e); }
             };
-            Ok(Self { hwnd, gfx, input: Input::default(), hits: Vec::new(), section: Section::General, ai_on: false, keyboard_focus: None, raised_for_open: false, horizontal_pager: Default::default(), scroll: 0.0, max_scroll: 0.0, scroll_section: Section::General })
+            Ok(Self { hwnd, gfx, input: Input::default(), hits: Vec::new(), section: Section::General, keyboard_focus: None, raised_for_open: false, horizontal_pager: Default::default(), scroll: 0.0, max_scroll: 0.0, scroll_section: Section::General })
         }
     }
 
     pub fn eyes_open(&self)->bool { self.section==Section::Eyes && unsafe{IsWindowVisible(self.hwnd)}.as_bool() }
-    pub fn show_ai(&mut self) {self.section=Section::Ai;self.show();}
     pub fn show_section(&mut self,key:&str){
-        self.section=match key {"chat-sites"=>Section::Ai,"filters"=>Section::Browser,_=>Section::ALL.into_iter().find(|s|s.key()==key).unwrap_or(Section::General)};
+        self.section=Section::ALL.into_iter().find(|s|s.key()==key).unwrap_or(Section::General);
         self.scroll=0.0;self.show();
     }
     pub fn show_about(&mut self) { self.section = Section::About; self.scroll = 0.0; self.show(); }
@@ -220,12 +204,6 @@ impl SettingsWindow {
     pub fn dismiss_model_picker(&mut self){self.input.focused=None;self.keyboard_focus=None;self.invalidate();}
     pub fn draw(&mut self, st: &mut AppState) -> Result<()> {
         self.input.begin_frame();
-        self.ai_on = st.ai_on();
-        if !self.section.visible(self.ai_on) {
-            self.section = Section::General;
-            self.input = Input::default();
-            self.keyboard_focus = None;
-        }
         let mut bounds = RECT::default();
         unsafe { GetWindowRect(self.hwnd, &mut bounds)?; }
         let width = bounds.right - bounds.left;
@@ -243,8 +221,8 @@ impl SettingsWindow {
         ui.c.stroke_rrect(area.inset(1.0, 1.0), 16.0, Color::white(0.10), 1.0);
         ui.c.text("Lumo", Rect::new(24.0, 16.0, SIDE - 40.0, 24.0), &TextStyle::headline());
         ui.c.text("Settings", Rect::new(24.0, 40.0, SIDE - 40.0, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM));
-        for (row_index, (i, section)) in Section::ALL.iter().copied().enumerate().filter(|(_, s)| s.visible(self.ai_on)).enumerate() {
-            let y = if section == Section::About { area.h - 62.0 } else { 82.0 + row_index as f32 * 46.0 };
+        for (i, section) in Section::ALL.iter().copied().enumerate() {
+            let y = if section == Section::About { area.h - 62.0 } else { 82.0 + i as f32 * 46.0 };
             let row = Rect::new(12.0, y, SIDE - 24.0, 40.0);
             let response = ui.button(wid_n("preferences.section", i as u64), row);
             if response.clicked { self.section = section; st.update.sheet = false; }
@@ -332,7 +310,7 @@ impl SettingsWindow {
                 WM_MOUSEHWHEEL => {
                     let delta = (wp.0 >> 16) as u16 as i16;
                     if let Some(forward) = self.horizontal_pager.feed(delta, crate::clock::mono()) {
-                        let sections: Vec<_> = Section::ALL.into_iter().filter(|s| s.visible(self.ai_on)).collect();
+                        let sections = Section::ALL;
                         let current = sections.iter().position(|s| *s == self.section).unwrap_or(0);
                         let next = if forward { (current + 1).min(sections.len() - 1) }
                             else { current.saturating_sub(1) };
@@ -460,40 +438,6 @@ fn draw_section(ui: &mut Ui, st: &mut AppState, section: Section, area: Rect) ->
     let before = st.settings.clone();
     let mut f = Form::new(area);
     match section {
-        Section::Search => {
-            f.group(ui,"Open apps",1);
-            if f.toggle(ui,"preferences.search-gesture","Open with right scroll","Scroll right on the closed island. Left opens AI.",Some(st.settings.search.horizontal_scroll)){st.settings.search.horizontal_scroll=!st.settings.search.horizontal_scroll;}
-            f.end();
-            if ui.pill(wid("preferences.open-search"),Rect::new(f.x+4.0,f.y,148.0,32.0),"Open apps",Some(Icon::Search),PillStyle::Primary(st.accent)).clicked {st.cmd(Command::OpenSearch);}
-            f.y+=48.0;
-            f.group(ui,"App sources",1);
-            if f.toggle(ui,"preferences.search-apps","Applications","Registered desktop and Microsoft Store apps",Some(st.settings.search.apps)){st.settings.search.apps=!st.settings.search.apps;}
-            f.end();
-            if (st.settings.search.apps || crate::services::search_integrations::enabled(&st.settings.search)) && ui.pill(wid("preferences.refresh-search"),Rect::new(f.x+4.0,f.y,166.0,30.0),"Refresh apps",None,PillStyle::Utility).clicked {st.cmd(Command::RefreshSearchApps);}
-            f.y+=44.0;
-            let note="Use + to add apps to the launcher. Hover to see names, drag to reorder or right-click to unpin.";
-            ui.c.text(note,Rect::new(f.x+4.0,f.y,f.w-8.0,60.0),&TextStyle::footnote().color(palette::TEXT_DIM).wrap().top());f.y+=68.0;
-        }
-        Section::Browser => {
-            f.y=crate::web_settings::adblocking(ui,st,area);
-            f.group(ui,"Website notifications",2);
-            if f.toggle(ui,"web.alerts","Allow notification requests","Websites still need your permission. Minimized apps stay connected.",Some(st.settings.web.alerts)){st.settings.web.alerts=!st.settings.web.alerts;}
-            if let Some(i)=f.choices(ui,"web.badges","Minimized app badge",&["Off","Dot","Number"],st.settings.web.badge as usize){st.settings.web.badge=i as u8;}
-            f.end();
-            f.group(ui,"Web browser",if st.settings.search.web{2}else{1});
-            if f.toggle(ui,"preferences.search-web","Enable browser","Open websites and web searches inside Lumo",Some(st.settings.search.web)){st.settings.search.web=!st.settings.search.web;}
-            if st.settings.search.web {let engines=lumo_core::search::Engine::ALL;let labels=engines.map(|e|e.name());if let Some(i)=f.choices(ui,"preferences.search-engine","Search engine",&labels,engines.iter().position(|e|*e==st.settings.search.engine).unwrap_or(0)){st.settings.search.engine=engines[i];}}
-            f.end();
-            if st.settings.search.web {
-                f.group(ui,"Browser",3);
-                if let Some(i)=f.choices(ui,"preferences.browser-layout","Island browser layout",&["Tall","Wide"],usize::from(st.settings.search.browser_wide)){st.settings.search.browser_wide=i==1;}
-                let heights=[480u16,680,840];
-                if let Some(i)=f.choices(ui,"preferences.browser-height","Island browser height",&["Short","Tall","Extra tall"],heights.iter().position(|h|*h==st.settings.search.browser_height).unwrap_or(usize::MAX)){st.settings.search.browser_height=heights[i];}
-                let size=f.row(ui,"Mini browser size",&format!("{} × {} · Resize freely from the window edges",st.settings.search.mini_width,st.settings.search.mini_height));
-                if ui.pill(wid("preferences.mini-size-reset"),Rect::new(size.right()-64.0,size.y+17.0,64.0,28.0),"Reset",None,PillStyle::Utility).clicked{st.settings.search.mini_width=560;st.settings.search.mini_height=680;}
-                f.end();
-            }
-        }
         Section::Shortcuts => {
             for (title,rows) in crate::shortcut_guide::GROUPS {
                 f.group(ui,title,rows.len());
@@ -501,7 +445,6 @@ fn draw_section(ui: &mut Ui, st: &mut AppState, section: Section, area: Rect) ->
                 f.end();
             }
         }
-        Section::Ai => { f.y=crate::pages::ai::settings(ui,st,area); }
         Section::General => {
             f.group(ui, "Startup", 2);
             if f.toggle(ui, "preferences.autostart", "Start with Windows", "Ready when you sign in", st.ui.autostart) {
@@ -514,13 +457,12 @@ fn draw_section(ui: &mut Ui, st: &mut AppState, section: Section, area: Rect) ->
             if f.toggle(ui, "preferences.sounds", "Reminder sounds", "A gentle chime when a timer finishes", Some(st.settings.sounds)) { st.settings.sounds = !st.settings.sounds; }
             f.end();
             let hover = st.settings.open_on_hover;
-            f.group(ui, "Interaction", if hover { 3 } else { 2 });
+            f.group(ui, "Interaction", if hover { 2 } else { 1 });
             if let Some(i) = f.choices(ui, "preferences.open-mode", "Open island with", &["Click", "Hover"], usize::from(hover)) { st.settings.open_on_hover = i == 1; }
             if hover {
                 let values = [0, 140, 220, 400];
                 if let Some(i) = f.choices(ui, "preferences.hover", "Hover delay", &["Instant", "Quick", "Normal", "Relaxed"], values.iter().position(|&v| v == st.settings.hover_delay_ms).unwrap_or(usize::MAX)) { st.settings.hover_delay_ms = values[i]; }
             }
-            if f.toggle(ui,"preferences.mouse-wheel-shortcuts","Mouse wheel shortcuts","Closed: up for AI, down for Search. Shift+wheel: compact views.",Some(st.settings.mouse_wheel_shortcuts)){st.settings.mouse_wheel_shortcuts=!st.settings.mouse_wheel_shortcuts;}
             f.end();
             f.group(ui, "Phone Drop", 1);
             let path = crate::paths::phone_inbox_dir(&st.settings).to_string_lossy().into_owned();
@@ -570,7 +512,7 @@ fn draw_section(ui: &mut Ui, st: &mut AppState, section: Section, area: Rect) ->
             let colors=[ClockColor::White,ClockColor::Blue,ClockColor::Mint,ClockColor::Rose,ClockColor::Gold];
             if let Some(i)=f.choices(ui,"preferences.clock-color","Clock color",&["White","Blue","Mint","Rose","Gold"],colors.iter().position(|v|*v==st.settings.clock_color).unwrap_or(usize::MAX)){st.settings.clock_color=colors[i];}
             if f.toggle(ui,"preferences.clock-accent","Windows accent (wallpaper-derived)","Follows Windows accent; Windows chooses how it is derived",Some(st.settings.clock_color==ClockColor::WindowsAccent)){st.settings.clock_color=if st.settings.clock_color==ClockColor::WindowsAccent{ClockColor::White}else{ClockColor::WindowsAccent};}
-            if f.toggle(ui,"preferences.closed-scroll","Scroll through compact views","Touchpad up/down or Shift+mouse wheel: time, performance, network",Some(st.settings.closed_scroll)){st.settings.closed_scroll=!st.settings.closed_scroll;}
+            if f.toggle(ui,"preferences.closed-scroll","Scroll through compact views","Scroll up or down over the closed island: time, performance, network",Some(st.settings.closed_scroll)){st.settings.closed_scroll=!st.settings.closed_scroll;}
             f.end();
             let time=lumo_core::datetime::fmt_clock(&st.local,st.settings.use_24h);ui.c.text(&time,Rect::new(f.x+16.0,f.y,f.w-32.0,42.0),&crate::closed::clock_style(st,24.0));f.y+=52.0;
         }
@@ -838,72 +780,6 @@ mod tests {
     use super::*;
     use lumo_core::{settings::Settings, store::Store};
 
-    #[test] #[ignore="requires a Windows desktop"]
-    fn web_preferences_manage_sites_and_shared_filters() {
-        let mut st=AppState::new(Settings::default(),Store::default());
-        let mut window=SettingsWindow::new(HWND::default()).unwrap();
-        st.settings.set_addon("ai",true);window.section=Section::Ai;window.draw(&mut st).unwrap();
-        assert!(!window.hits.iter().any(|h|h.id==wid("web.site.add")||h.id==wid_n("preferences.subsection",1)));
-        window.section=Section::Browser;window.draw(&mut st).unwrap();
-        let was=st.settings.web.adblocking;
-        window.input.clicked=Some((wid("web.adblocking.enabled"),MouseButton::Left));window.draw(&mut st).unwrap();window.draw(&mut st).unwrap();assert_eq!(st.settings.web.adblocking,!was);
-        for id in ["web.list.url","web.list.add","web.filters.custom","web.filters.enabled","web.list.update","web.adblocking.prepare"] {assert!(!window.hits.iter().any(|h|h.id==wid(id)),"the retired list/download editor must be absent");}
-        assert!(!window.hits.iter().any(|h|h.id==wid("preferences.search-apps")||h.id==wid("preferences.google-suggestions")),"Browser has no Search source controls");
-        if let Some(dir)=std::env::var_os("LUMO_WEB_QA") {
-            let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();
-            for section in [Section::Ai,Section::Search,Section::Browser,Section::Shortcuts] {
-                window.scroll=0.0;let(w,h,p,_,_)=window.selftest_capture(&mut st,section).unwrap();
-                crate::png::save_rgba(dir.join(format!("{}.png",section.key())),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();
-            }
-        }
-    }
-
-    #[test] #[ignore="requires a Windows desktop"]
-    fn search_preferences_configure_gestures_sources_and_explicit_actions(){
-        let mut st=AppState::new(Settings::default(),Store::default());let mut window=SettingsWindow::new(HWND::default()).unwrap();window.section=Section::Search;window.draw(&mut st).unwrap();
-        assert!(st.cmds.is_empty(),"opening preferences does not start discovery");
-        for id in ["preferences.search-gesture","preferences.search-apps"]{window.input.clicked=Some((wid(id),MouseButton::Left));window.draw(&mut st).unwrap();}
-        assert!(!st.settings.search.horizontal_scroll&&!st.settings.search.apps);
-        st.settings.search.web=true;
-        for id in ["preferences.search-actions","preferences.search-browser-content","preferences.action-add"]{assert!(!window.hits.iter().any(|h|h.id==wid(id)));}
-        if let Some(dir)=std::env::var_os("LUMO_SEARCH_QA"){let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();window.scroll=156.0;let(w,h,p,_,_)=window.selftest_capture(&mut st,Section::Browser).unwrap();crate::png::save_rgba(dir.join("search-sources.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-        window.section=Section::Search;window.draw(&mut st).unwrap();
-        window.input.clicked=Some((wid("preferences.google-suggestions"),MouseButton::Left));window.draw(&mut st).unwrap();assert!(st.settings.search.google_suggestions);
-        window.section=Section::Browser;window.scroll=window.max_scroll;window.draw(&mut st).unwrap();
-        window.input.clicked=Some((wid_n("preferences.browser-layout",1),MouseButton::Left));window.draw(&mut st).unwrap();assert!(st.settings.search.browser_wide);
-        window.input.clicked=Some((wid_n("preferences.browser-height",2),MouseButton::Left));window.draw(&mut st).unwrap();assert_eq!(st.settings.search.browser_height,840);
-        assert!(!window.hits.iter().any(|h|h.id==wid("preferences.desktop-sites")));
-        st.settings.search.mini_width=389;st.settings.search.mini_height=317;
-        window.input.clicked=Some((wid("preferences.mini-size-reset"),MouseButton::Left));window.draw(&mut st).unwrap();assert_eq!((st.settings.search.mini_width,st.settings.search.mini_height),(560,680));
-        if let Some(dir)=std::env::var_os("LUMO_SEARCH_QA"){let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();let(w,h,p,_,_)=window.selftest_capture(&mut st,Section::Browser).unwrap();crate::png::save_rgba(dir.join("browser-preferences.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-        window.section=Section::Search;window.draw(&mut st).unwrap();
-        window.input.clicked=Some((wid("preferences.open-search"),MouseButton::Left));window.draw(&mut st).unwrap();assert!(st.cmds.contains(&Command::OpenSearch));
-        st.settings.search=Default::default();window.draw(&mut st).unwrap();window.input.clicked=Some((wid("preferences.refresh-search"),MouseButton::Left));window.draw(&mut st).unwrap();assert!(st.cmds.contains(&Command::RefreshSearchApps));
-        if let Some(dir)=std::env::var_os("LUMO_SEARCH_QA"){let dir=std::path::PathBuf::from(dir);std::fs::create_dir_all(&dir).unwrap();window.scroll=0.0;let(w,h,p,_,_)=window.selftest_capture(&mut st,Section::Browser).unwrap();crate::png::save_rgba(dir.join("search-preferences.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
-    }
-
-    #[test]
-    #[ignore = "requires a Windows desktop"]
-    fn disabled_ai_is_hidden_from_settings_and_swipe_navigation() {
-        let mut st = AppState::new(Settings::default(), Store::default());
-        let mut window = SettingsWindow::new(HWND::default()).unwrap();
-        window.section = Section::Music;
-        window.draw(&mut st).unwrap();
-        assert!(!window.hits.iter().any(|h| h.id == wid_n("preferences.section", 4)));
-        window.message(WM_MOUSEHWHEEL, WPARAM(120usize << 16), LPARAM(0));
-        assert!(window.section == Section::Focus);
-        st.settings.set_addon("ai", true);
-        window.show_ai();
-        window.draw(&mut st).unwrap();
-        assert!(window.section == Section::Ai);
-        assert!(window.hits.iter().any(|h| h.id == wid_n("preferences.section", 4)));
-        st.settings.set_addon("ai", false);
-        window.draw(&mut st).unwrap();
-        assert!(window.section == Section::General);
-        assert!(!window.hits.iter().any(|h| h.id == wid_n("preferences.section", 4)));
-        assert!(!window.hits.iter().any(|h| h.id == wid("ai.key")));
-    }
-
     #[test]
     #[ignore = "requires a Windows desktop"]
     fn about_update_controls_and_states() {
@@ -1003,7 +879,6 @@ mod tests {
     #[ignore = "requires a Windows desktop"]
     fn settings_window_renders_and_reopens() {
         let mut st = AppState::new(Settings::default(), Store::default());
-        st.settings.set_addon("ai", true);
         st.ui.autostart = Some(false);
         let mut window = SettingsWindow::new(HWND::default()).unwrap();
         window.show();
@@ -1048,13 +923,6 @@ mod tests {
         window.draw(&mut st).unwrap();
         assert!(!st.settings.open_on_hover);
         assert!(!window.hits.iter().any(|hit| hit.id == wid_n("preferences.hover", 0)));
-        window.scroll=window.max_scroll;window.draw(&mut st).unwrap();
-        assert!(window.hits.iter().any(|h|h.id==wid("preferences.mouse-wheel-shortcuts")));
-        for expected in [false,true] {
-            window.input.clicked=Some((wid("preferences.mouse-wheel-shortcuts"),MouseButton::Left));window.draw(&mut st).unwrap();
-            assert_eq!(st.settings.mouse_wheel_shortcuts,expected);
-        }
-        if let Some(dir)=&output{let(w,h,p,_,_)=window.selftest_capture(&mut st,Section::General).unwrap();crate::png::save_rgba(dir.join("settings-mouse-wheel.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
         window.section = Section::Music;
         for (id,lyrics,scroll) in [("preferences.music-lyrics",false,true),("preferences.music-scroll",false,false),("preferences.music-lyrics",true,false),("preferences.music-scroll",true,true)] {
             st.cmds.clear();window.input.clicked=Some((wid(id),MouseButton::Left));window.draw(&mut st).unwrap();
@@ -1091,10 +959,10 @@ mod tests {
         assert_eq!(unsafe { GetWindowLongPtrW(window.hwnd, GWL_STYLE) } as u32 & WS_MINIMIZEBOX.0, 0);
         window.message(WM_MOUSEHWHEEL, WPARAM(120usize << 16), LPARAM(0));
         window.draw(&mut st).unwrap();
-        assert!(window.section == Section::Ai);
+        assert!(window.section == Section::Focus);
         window.message(WM_MOUSEHWHEEL, WPARAM(120usize << 16), LPARAM(0));
         window.draw(&mut st).unwrap();
-        assert!(window.section == Section::Ai, "inertial packets in the same swipe must not skip sections");
+        assert!(window.section == Section::Focus, "inertial packets in the same swipe must not skip sections");
         window.show();
         assert!(!unsafe { IsIconic(window.hwnd) }.as_bool());
         let hwnd = window.hwnd;

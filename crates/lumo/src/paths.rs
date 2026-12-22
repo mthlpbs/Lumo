@@ -51,10 +51,6 @@ pub fn lyrics_cache_dir() -> PathBuf {
     cache_dir().join("lyrics")
 }
 
-pub fn web_apps_icons_dir() -> PathBuf {
-    cache_dir().join("web-apps").join("icons")
-}
-
 /// The selected local-lyrics library. An empty preference follows Windows'
 /// Music known folder, so redirected and OneDrive Music folders work too.
 pub fn music_dir(settings: &lumo_core::settings::Settings) -> PathBuf {

@@ -416,13 +416,6 @@ impl<'a, 'g> Ui<'a, 'g> {
     pub fn text_input_row(&mut self, id: WidgetId, r: Rect, buf: &mut String, placeholder: &str, max_chars: usize, accent: Color, icon: Option<Icon>) -> TextInputResp {
         self.text_input_styled(id, r, buf, placeholder, max_chars, InputLook::Row { accent, icon })
     }
-    pub fn text_input_capsule(&mut self, id: WidgetId, r: Rect, buf: &mut String, placeholder: &str, max_chars: usize, accent: Color) -> TextInputResp {
-        self.search_editor(id, r, buf, placeholder, max_chars, accent, false, None)
-    }
-    /// Browser address field, with space reserved for its trailing reload control.
-    pub fn address_input(&mut self, id: WidgetId, r: Rect, buf: &mut String, accent: Color, progress: Option<f32>) -> TextInputResp {
-        self.search_editor(id, r, buf, "", 2048, accent, true, progress)
-    }
 
     pub fn text_secret(&mut self,id:WidgetId,r:Rect,buf:&mut String,placeholder:&str,max_chars:usize)->TextInputResp {
         self.text_input_styled(id,r,buf,placeholder,max_chars,InputLook::Secret)
@@ -457,77 +450,6 @@ impl<'a, 'g> Ui<'a, 'g> {
                 self.input.selection_all=false;self.repaint=true;
             }
         }
-    }
-
-    fn search_editor(&mut self,id:WidgetId,r:Rect,buf:&mut String,placeholder:&str,max_chars:usize,accent:Color,address:bool,progress:Option<f32>)->TextInputResp{
-        // Editing an address uses the whole field; browser controls are hidden.
-        self.interact(id,r,CursorKind::Text);
-        let inner=Rect::new(r.x+if address{14.0}else{43.0},r.y,(r.w-if address{28.0}else{58.0}).max(1.0),r.h);
-        let style=TextStyle::new(crate::gfx::ts::BODY);
-        let mut out=TextInputResp::default();
-        let scroll=if self.input.focused==Some(id)&&self.input.selection_owner==Some(id){self.input.text_scroll}else{0.0};
-        self.text_pointer(id,buf,&style,10000.0,Point::new(inner.x-scroll,inner.y),false);
-        let focused=self.input.focused==Some(id);out.focused=focused;
-        if focused{
-            if self.input.selection_all{self.input.selection_anchor=Some(0);self.input.caret=buf.chars().count();}
-            let mut chars:Vec<char>=buf.chars().collect();let mut caret=self.input.caret.min(chars.len());let mut anchor=self.input.selection_anchor.map(|p|p.min(chars.len()));
-            for key in std::mem::take(&mut self.input.keys){
-                let selected=anchor.filter(|a|*a!=caret).map(|a|a.min(caret)..a.max(caret));
-                match key{
-                    KeyInput::Char(c) if !c.is_control()=>{
-                        if let Some(range)=selected{caret=range.start;chars.drain(range);}
-                        anchor=None;if chars.len()<max_chars{chars.insert(caret,c);caret+=1;out.changed=true;}
-                    },
-                    KeyInput::Backspace|KeyInput::Delete|KeyInput::Cut=>{
-                        if key==KeyInput::Cut{if let Some(range)=selected.clone(){self.input.clipboard_write=Some(chars[range].iter().collect());}}
-                        if let Some(range)=selected{caret=range.start;chars.drain(range);anchor=None;out.changed=true;}
-                        else if key==KeyInput::Backspace&&caret>0{caret-=1;chars.remove(caret);anchor=None;out.changed=true;}
-                        else if key==KeyInput::Delete&&caret<chars.len(){chars.remove(caret);anchor=None;out.changed=true;}
-                    },
-                    KeyInput::Copy=>{if let Some(range)=selected{self.input.clipboard_write=Some(chars[range].iter().collect());}},
-                    KeyInput::SelectAll=>{anchor=Some(0);caret=chars.len();},
-                    KeyInput::Left|KeyInput::Right|KeyInput::Home|KeyInput::End|KeyInput::SelectLeft|KeyInput::SelectRight|KeyInput::SelectHome|KeyInput::SelectEnd=>{
-                        let extend=matches!(key,KeyInput::SelectLeft|KeyInput::SelectRight|KeyInput::SelectHome|KeyInput::SelectEnd);
-                        let next=match key{KeyInput::Left if selected.is_some()=>selected.as_ref().unwrap().start,KeyInput::Right if selected.is_some()=>selected.as_ref().unwrap().end,KeyInput::Left|KeyInput::SelectLeft=>caret.saturating_sub(1),KeyInput::Right|KeyInput::SelectRight=>(caret+1).min(chars.len()),KeyInput::Home|KeyInput::SelectHome=>0,_=>chars.len()};
-                        if extend{anchor=Some(anchor.unwrap_or(caret));}else{anchor=None;}caret=next;
-                    },
-                    KeyInput::Enter=>out.submitted=true,
-                    KeyInput::Escape=>out.cancelled=true,
-                    _=>{},
-                }
-            }
-            *buf=chars.into_iter().collect();self.input.caret=caret;self.input.selection_anchor=anchor;
-            self.input.selection_all=anchor==Some(0)&&caret==buf.chars().count()&&caret>0;
-            if out.changed||out.submitted||out.cancelled{self.repaint=true;}
-        }
-        let radius=if address{12.0}else{r.h/2.0};
-        self.c.fill_rrect(r,radius,Color::white(if focused{0.10}else{0.055}));
-        if let Some(progress) = progress {
-            // Actual navigation milestones fill the entire field behind its
-            // text and controls. No timer, pulsing or simulated progress.
-            self.c.push_outline_mask(&crate::pill::shape::segments(r, radius));
-            self.c.fill_rect(r, accent.mul_alpha(0.035));
-            let width = r.w * progress.clamp(0.0, 1.0);
-            self.c.fill_rect(Rect::new(r.x, r.y, width, r.h), accent.mul_alpha(0.14));
-            self.c.fill_rect(Rect::new(r.x, r.bottom()-2.0, width, 2.0), accent);
-            self.c.pop_shape_mask();
-        }
-        self.c.stroke_rrect(r.inset(0.5,0.5),radius,Color::white(if focused{0.16}else{0.09}),1.0);
-        if !address{self.c.icon(Icon::Search,Rect::new(r.x+15.0,r.center().y-8.0,16.0,16.0),palette::TEXT_DIM);}
-        let compact=address&&!focused;let location=if compact{crate::search_web::display_address(buf)}else{String::new()};let display=if compact{&location}else{buf};
-        let (cx,_,height)=self.c.text_caret(display,&style,10000.0,if focused{self.input.caret}else{0});let y=inner.center().y-height/2.0;
-        let width=self.c.measure(display,&style,10000.0).0;
-        if focused{
-            if cx<self.input.text_scroll{self.input.text_scroll=cx;}else if cx>self.input.text_scroll+inner.w-3.0{self.input.text_scroll=cx-inner.w+3.0;}
-            self.input.text_scroll=self.input.text_scroll.clamp(0.0,(width-inner.w+3.0).max(0.0));
-        }
-        let scroll=if focused{self.input.text_scroll}else{0.0};self.c.clip(inner);
-        if focused{if let Some(a)=self.input.selection_anchor{for hit in self.c.text_selection(display,&style,a.min(self.input.caret),a.max(self.input.caret)){self.c.fill_rect(Rect::new(inner.x+hit.x-scroll,y+hit.y,hit.w,hit.h),accent.mul_alpha(0.35));}}}
-        let text_style=if compact{style.center()}else{style};
-        if display.is_empty(){self.c.text(placeholder,inner,&style.color(palette::TEXT_FAINT));}
-        else{self.c.text(display,Rect::new(inner.x-scroll,inner.y,if focused{width.max(inner.w)+1.0}else{inner.w},inner.h),&text_style);}
-        if focused&&self.input.caret_visible(self.now,out.changed,address||!display.is_empty()){self.c.line(Point::new(inner.x+cx-scroll+0.5,y+2.0),Point::new(inner.x+cx-scroll+0.5,y+height-2.0),palette::TEXT,1.5);}
-        self.c.unclip();out
     }
 
     fn text_input_styled(&mut self, id: WidgetId, r: Rect, buf: &mut String, placeholder: &str, max_chars: usize, look: InputLook) -> TextInputResp {
@@ -780,7 +702,7 @@ mod caret_tests {
     use super::*;
     #[test]
     fn caret_blinks_on_boundaries_restarts_after_edit_and_rests_with_selection_or_no_focus(){
-        let id=wid("ai.prompt");let mut input=Input::default();input.focused=Some(id);input.caret_key=Some((id,0,None));input.caret_period=Some(0.5);
+        let id=wid("tasks.input");let mut input=Input::default();input.focused=Some(id);input.caret_key=Some((id,0,None));input.caret_period=Some(0.5);
         assert!(input.caret_visible(0.0,false,true));assert_eq!(input.caret_wake,Some(0.5));
         assert!(!input.caret_visible(0.51,false,true));assert_eq!(input.caret_wake,Some(1.0));
         assert!(input.caret_visible(0.6,true,true));assert_eq!(input.caret_wake,Some(1.1));

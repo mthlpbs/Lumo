@@ -24,7 +24,7 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     // Two equal columns; each whole feature is a click target.
     for (i, addon) in ALL.iter().enumerate() {
         let cell = Rect::new(area.x + (i % 2) as f32 * (width + GAP), area.y + (i / 2) as f32 * (HEIGHT + GAP), width, HEIGHT);
-        let id = wid(match addon.id { "script" => "addons.script", "clipboard" => "addons.clipboard", _ => "addons.ai" });
+        let id = wid(if addon.id == "script" { "addons.script" } else { "addons.clipboard" });
         let response = ui.button(id, cell);
         if response.clicked { toggle(st, addon.id); }
         if response.hovered || response.pressed {
@@ -36,7 +36,7 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
         super::settings::draw_switch(ui.c, switch, st.settings.addon_on(addon.id), st.accent);
         ui.c.text(addon.blurb, Rect::new(cell.x + INSET, cell.y + 30.0, cell.w - 2.0 * INSET, 30.0), &TextStyle::footnote().color(palette::TEXT_DIM).wrap().top());
     }
-    let cell=Rect::new(area.right()-width,area.y+HEIGHT+GAP,width,HEIGHT);
+    let cell=Rect::new(area.x,area.y+HEIGHT+GAP,width,HEIGHT);
     let switch=Rect::new(cell.right()-INSET-30.,cell.y+7.,30.,18.);
     let open=ui.button(wid("addons.eye.settings"),cell);
     let toggle=ui.button(wid("addons.eye.toggle"),switch.inset(-6.,-6.));
@@ -66,24 +66,5 @@ mod tests {
         assert!(matches!(st.cmds.last(), Some(Command::SaveSettings)));
         toggle(&mut st, "script");
         assert!(!st.settings.addon_on("script"));
-    }
-
-    #[test]
-    fn ai_switch_keeps_configuration_across_disable_and_reload() {
-        let mut st = AppState::new(Settings::default(), Store::default());
-        st.settings.ai.last_site = "claude".into();
-        let config = st.settings.ai.clone();
-        assert!(!st.ai_on());
-        toggle(&mut st, "ai");
-        assert!(st.ai_on());
-        toggle(&mut st, "ai");
-        let saved = serde_json::to_string(&st.settings).unwrap();
-        let settings: Settings = serde_json::from_str(&saved).unwrap();
-        let mut reloaded = AppState::new(settings.sanitized(), Store::default());
-        assert!(!reloaded.ai_on());
-        assert_eq!(reloaded.settings.ai, config);
-        toggle(&mut reloaded, "ai");
-        assert!(reloaded.ai_on());
-        assert_eq!(reloaded.settings.ai, config);
     }
 }

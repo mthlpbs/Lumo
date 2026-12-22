@@ -117,7 +117,6 @@ pub struct Hud {
 #[derive(Clone, Debug, PartialEq)]
 pub enum NoticeAction {
     OpenPage(PageKind),
-    OpenAiSite(crate::ai_sites::Site),
     /// Open Focus and start the (idle) timer.
     StartFocus,
     /// Open the Update sheet in Settings (a new version's notice).
@@ -148,12 +147,6 @@ pub struct Notice {
     pub until: f64,
     pub action: Option<NoticeAction>,
     pub inline: Option<InlineAction>,
-}
-impl Notice {
-    /// An unread reply waits for an explicit open/dismiss, without a timer.
-    pub fn is_ai_reply(&self) -> bool {
-        matches!(self.action, Some(NoticeAction::OpenAiSite(_)))
-    }
 }
 
 /// What the app knows about new versions.
@@ -349,8 +342,6 @@ pub struct ForegroundApp {
 pub struct AppState {
     pub eye_status:(u32,bool,bool),
     pub closed_view:lumo_core::settings::ClosedView,
-    pub search: crate::search::State,
-    pub ai: crate::ai::State,
     pub foreground_app: Option<ForegroundApp>,
     pub settings: Settings,
     pub store: Store,
@@ -435,11 +426,7 @@ impl AppState {
         self.phone_holds_island() || self.script_holds_island()
     }
 
-    pub fn new(settings: Settings, mut store: Store) -> Self {
-        lumo_core::pinned_sites::sanitize(&mut store.pinned_sites);
-        lumo_core::web_apps::sanitize(&mut store.web_apps);
-        lumo_core::search::sanitize_pins(&mut store.search_pins);
-        store.search_usage.retain(|id,_|!id.starts_with("file:"));
+    pub fn new(settings: Settings, store: Store) -> Self {
         let pomodoro = Pomodoro::new(settings.pomodoro.clone());
         let page = PageKind::from_key(if settings.remember_page && !store.last_page.is_empty() {
             &store.last_page
@@ -448,8 +435,6 @@ impl AppState {
         });
         let mut st = Self {
             closed_view:Default::default(),
-            search: crate::search::State::default(),
-            ai: crate::ai::State::default(),
             settings,
             foreground_app: None,
             store,
@@ -497,7 +482,7 @@ impl AppState {
         }
         // Last open on an optional page, since switched off: open
         // where a new island does.
-        if (st.page == PageKind::Script && !st.script_on()) || (st.page == PageKind::Clipboard && !st.settings.clipboard_history) || (st.page == PageKind::Ai && !st.ai_on()) {
+        if (st.page == PageKind::Script && !st.script_on()) || (st.page == PageKind::Clipboard && !st.settings.clipboard_history) {
             st.page = PageKind::ALL[0];
         }
         st
@@ -511,10 +496,6 @@ impl AppState {
     /// The Script reader add-on is on: the Script tab shows.
     pub fn script_on(&self) -> bool {
         self.addon(lumo_core::addons::SCRIPT_READER.id) == AddonStatus::Ready
-    }
-
-    pub fn ai_on(&self) -> bool {
-        self.settings.addon_on(lumo_core::addons::AI_COMPANION.id)
     }
 
     pub fn cmd(&mut self, c: Command) {

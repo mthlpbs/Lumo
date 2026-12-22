@@ -273,16 +273,6 @@ const BLINK_LEN: f64 = 0.14;
 
 pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) {
     if let Mode::Readout(v)=m{crate::closed::draw(ui,st,*v,body);return;}
-    if st.ai_on() && ui.input.ctrl && !matches!(m,Mode::Aside|Mode::Expanded(_)|Mode::Hud(_)|Mode::Notice) && ui.hovered(body) {
-        let width=body.w.min(118.0);let r=Rect::new(body.right()-width,body.y,width,body.h);
-        if ui.hovered(r){
-            // A shortcut occupies only the trailing part; the rest opens the current page.
-            ui.c.fill_rrect(r.inset(3.0,3.0),12.0,Color::rgba(0.03,0.03,0.035,1.0));
-            ui.c.icon(Icon::Sparkles,Rect::new(r.x+9.0,r.center().y-8.0,16.0,16.0),palette::BLUE);
-            ui.c.text("Ask AI…",Rect::new(r.x+33.0,r.y,(r.w-37.0).max(0.0),r.h),&TextStyle::new(13.0).color(palette::TEXT_DIM));
-            ui.button(wid("ai.shortcut"),r);return;
-        }
-    }
     if crate::pill::draw(ui, st, m, body) { return; }
     match m {
         Mode::Idle => draw_idle(ui, st, body),
@@ -680,7 +670,7 @@ pub(crate) fn inline_look(st: &AppState, n: &Notice, a: InlineAction) -> (&'stat
         // Orange for focus; a break starts in its own green.
         InlineAction::StartFocus => ("Start", Some(Icon::Play), phase_color(st.pomodoro.phase)),
         InlineAction::WhatsNew => ("What's new", Some(Icon::Open), n.color),
-        InlineAction::Hide => (if n.is_ai_reply(){"Dismiss"}else{"Hide"}, None, palette::TEXT_DIM),
+        InlineAction::Hide => ("Hide", None, palette::TEXT_DIM),
     }
 }
 

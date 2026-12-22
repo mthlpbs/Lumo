@@ -4,19 +4,6 @@ fn main() {
     println!("cargo:rerun-if-changed=res/lumo.ico");
     // Only Windows targets get the icon, manifest (Per-Monitor-V2 DPI) and version info.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=vendor/webview2/WebView2Loader.dll");
-        // This is Microsoft's 165 KiB locator, not the browser engine. It is
-        // loaded only when web search is explicitly opened. Copy beside the
-        // EXE for direct Cargo runs as well as the portable/setup packages.
-        let loader = std::path::Path::new("vendor/webview2/WebView2Loader.dll");
-        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        if let Some(bin_dir) = output.ancestors().nth(3) {
-            let destination = bin_dir.join("WebView2Loader.dll");
-            let source = std::fs::read(loader).expect("Microsoft WebView2 loader is missing");
-            if std::fs::read(&destination).ok().as_ref() != Some(&source) {
-                std::fs::write(destination, source).expect("could not copy the WebView2 loader beside Lumo");
-            }
-        }
         // Panics with a clear message if rc.exe / x86_64-w64-mingw32-windres is missing.
         embed_resource::compile("res/lumo.rc", embed_resource::NONE);
         // MSVC builds: resolve statically imported non-KnownDLLs (d2d1, dwrite,

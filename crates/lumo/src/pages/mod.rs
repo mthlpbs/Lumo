@@ -9,7 +9,6 @@
 //! [`crate::commands::Command`]s for side effects (media control, opening
 //! files, saving, …).
 
-pub mod ai;
 pub mod clipboard;
 pub mod focus;
 pub mod media;
@@ -44,7 +43,6 @@ pub fn header_rect(body: Rect) -> Rect {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PageKind {
-    Ai,
     Media,
     Focus,
     Shelf,
@@ -61,7 +59,7 @@ pub enum PageKind {
 }
 
 impl PageKind {
-    pub const ALL: [PageKind; 10] = [
+    pub const ALL: [PageKind; 9] = [
         PageKind::Media,
         PageKind::Focus,
         PageKind::Shelf,
@@ -69,14 +67,12 @@ impl PageKind {
         PageKind::Clipboard,
         PageKind::System,
         PageKind::Script,
-        PageKind::Ai,
         PageKind::Addons,
         PageKind::Settings,
     ];
 
     pub fn key(self) -> &'static str {
         match self {
-            PageKind::Ai => "ai",
             PageKind::Media => "media",
             PageKind::Focus => "focus",
             PageKind::Shelf => "shelf",
@@ -96,7 +92,6 @@ impl PageKind {
 
     pub fn title(self) -> &'static str {
         match self {
-            PageKind::Ai => "Ask AI",
             PageKind::Media => "Music",
             PageKind::Focus => "Focus",
             PageKind::Shelf => "Shelf",
@@ -111,7 +106,6 @@ impl PageKind {
 
     pub fn icon(self) -> Icon {
         match self {
-            PageKind::Ai => Icon::Sparkles,
             PageKind::Media => Icon::Music,
             PageKind::Focus => Icon::Timer,
             PageKind::Shelf => Icon::Tray,
@@ -136,7 +130,7 @@ impl PageKind {
 
     /// Has a tab in the header's row (Settings has the gear instead).
     pub fn tabbed(self) -> bool {
-        !matches!(self,PageKind::Settings|PageKind::Ai)
+        self != PageKind::Settings
     }
 }
 
@@ -144,7 +138,6 @@ pub fn tabs(st: &AppState) -> Vec<PageKind> {
     PageKind::ALL
         .into_iter()
         .filter(|p| match p {
-            PageKind::Ai => false,
             PageKind::Script => st.script_on(),
             PageKind::Clipboard => st.settings.clipboard_history,
             p => p.tabbed(),
@@ -162,7 +155,6 @@ pub fn step_tab(p: PageKind, st: &AppState, forward: bool) -> PageKind {
 
 pub fn content_height(p: PageKind, st: &AppState) -> f32 {
     match p {
-        PageKind::Ai => ai::height(st),
         PageKind::Media => media::height(st),
         PageKind::Focus => focus::height(st),
         PageKind::Shelf => shelf::height(st),
@@ -181,7 +173,6 @@ pub fn content_height(p: PageKind, st: &AppState) -> f32 {
 /// repaint.
 pub fn next_wake(page: PageKind, st: &AppState) -> Option<f64> {
     let wake = match page {
-        PageKind::Ai => ai::next_wake(st),
         PageKind::Clipboard => clipboard::next_wake(st),
         PageKind::Tasks => tasks::next_wake(st),
         PageKind::Shelf => shelf::next_wake(st),
@@ -209,11 +200,6 @@ const SLIDE: f32 = 20.0;
 /// one fades in; the old page is drawn without input (it can't be clicked).
 /// `body` is the island at its final size, so nothing reflows while it opens.
 pub fn draw_expanded(ui: &mut Ui, st: &mut AppState, body: Rect, page: PageKind, transition: Option<PageTransition>) {
-    if st.search.view.is_some() { crate::search::draw(ui, st, body); return; }
-    if page == PageKind::Ai {
-        crate::ai_sites::draw_web(ui, st, body, false);
-        return;
-    }
     if crate::pill::expanded::draw(ui, st, body, page, transition) {
         return;
     }
@@ -284,7 +270,6 @@ pub(crate) fn draw_pages(ui: &mut Ui, st: &mut AppState, body: Rect, header: Rec
 
 pub(crate) fn draw_page(ui: &mut Ui, st: &mut AppState, area: Rect, page: PageKind) {
     match page {
-        PageKind::Ai => crate::ai_sites::draw_web(ui, st, area, false),
         PageKind::Media => media::draw(ui, st, area),
         PageKind::Focus => focus::draw(ui, st, area),
         PageKind::Shelf => shelf::draw(ui, st, area),
@@ -495,7 +480,7 @@ mod tests {
 
     #[test]
     fn removed_pages_in_old_preferences_fall_back_to_music() {
-        for old in ["health", "money", "water", "prayer", "settings"] {
+        for old in ["health", "money", "water", "prayer", "settings", "ai"] {
             assert_eq!(PageKind::from_key(old), PageKind::Media);
             let settings = Settings { start_page: old.into(), ..Settings::default() };
             assert_eq!(AppState::new(settings, Store::default()).page, PageKind::Media);
@@ -518,19 +503,6 @@ mod tests {
         assert!(!tabs(&st).contains(&PageKind::Clipboard), "off by default since 0.2.7");
         st.settings.set_addon(lumo_core::addons::CLIPBOARD_HISTORY.id, true);
         assert!(tabs(&st).contains(&PageKind::Clipboard));
-    }
-
-    #[test]
-    fn ai_is_a_gesture_surface_and_never_a_tab_or_automatic_start_page() {
-        let mut settings = Settings { start_page: "ai".into(), ..Settings::default() };
-        let store = Store { last_page: "ai".into(), ..Store::default() };
-        let st = AppState::new(settings.clone(), store.clone());
-        assert!(!tabs(&st).contains(&PageKind::Ai));
-        assert_eq!(st.page, PageKind::Media);
-        settings.set_addon("ai", true);
-        let st = AppState::new(settings, store);
-        assert!(!tabs(&st).contains(&PageKind::Ai));
-        assert_eq!(st.page, PageKind::Media);
     }
 
     #[test]

@@ -32,13 +32,6 @@ pub const STORE_VERSION: u32 = 1;
 #[serde(default)]
 pub struct Store {
     pub version: u32,
-    pub search_usage: BTreeMap<String, crate::search::Usage>,
-    #[serde(default = "crate::search::default_pins")]
-    pub search_pins: Vec<String>,
-    #[serde(alias="bookmarks")]
-    pub pinned_sites: Vec<crate::pinned_sites::PinnedSite>,
-    #[serde(default)]
-    pub web_apps: Vec<crate::web_apps::WebApp>,
     pub tasks: TaskList,
     /// Drinks logged by the retired Water page. Kept
     /// exactly as it was, so an update never throws a person's history away.
@@ -58,10 +51,6 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             version: STORE_VERSION,
-            search_usage: BTreeMap::new(),
-            search_pins: crate::search::default_pins(),
-            pinned_sites: vec![],
-            web_apps: vec![],
             tasks: TaskList::default(),
             water: serde_json::Value::Null,
             shelf: Shelf::default(),
@@ -361,6 +350,21 @@ mod tests {
         let (back, outcome): (Store, _) = load_json(&p);
         assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(back, s);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn legacy_browser_and_search_fields_load_and_drop_on_save() {
+        let d = tmpdir("legacy-web");
+        let p = d.join("data.json");
+        fs::write(&p, r#"{"version":1,"search_usage":{"a":{"count":1,"last":2}},"search_pins":["lumo-browser"],"pinned_sites":[{"title":"Ex","url":"https://example.com/"}],"web_apps":[{"id":"wa","name":"App","url":"https://example.com/"}]}"#).unwrap();
+        let (s, outcome): (Store, _) = load_json(&p);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        save_json_atomic(&p, &s).unwrap();
+        let saved = fs::read_to_string(&p).unwrap();
+        for key in ["search_usage", "search_pins", "pinned_sites", "web_apps"] {
+            assert!(!saved.contains(key), "should omit {key}: {saved}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

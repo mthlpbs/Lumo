@@ -15,16 +15,6 @@ mod plog;
 #[cfg(windows)]
 mod activities;
 #[cfg(windows)]
-mod ai;
-#[cfg(windows)]
-mod ai_sites;
-#[cfg(windows)]
-mod web_settings;
-#[cfg(windows)]
-mod web_blocking;
-#[cfg(windows)]
-mod ai_window;
-#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod autostart;
@@ -68,22 +58,7 @@ mod shell;
 mod state;
 #[cfg(windows)]
 mod settings_window;
-#[cfg(windows)]
-mod search;
-mod browser_home;
 mod shortcut_guide;
-#[cfg(windows)]
-mod search_web;
-#[cfg(windows)]
-mod browser_window;
-#[cfg(windows)]
-mod quickball;
-#[cfg(windows)]
-mod web_chrome;
-#[cfg(windows)]
-mod search_menu;
-#[cfg(windows)]
-mod native_menu;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

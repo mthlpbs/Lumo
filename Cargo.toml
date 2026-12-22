@@ -4,7 +4,7 @@ members = ["crates/lumo-core", "crates/lumo"]
 
 [workspace.package]
 # Date-based Windows build: year.monthday.build (increment build on the same day).
-version = "2026.1221.2"
+version = "2026.1221.3"
 edition = "2021"
 publish = false
 authors = ["mthlpbs"]
@@ -43,41 +43,4 @@ opt-level = "s"
 [profile.release.package.serde_json]
 opt-level = "s"
 [profile.release.package.qrcodegen]
-opt-level = "s"
-
-# Optional Search web results use the installed Edge runtime. These bindings
-# run only during browser setup and callbacks, never on island frames.
-[profile.release.package.webview2-com]
-opt-level = "s"
-[profile.release.package.webview2-com-sys]
-opt-level = "s"
-
-# Ad blocking runs on page/network events, never in an island frame.
-[profile.release.package.adblock]
-opt-level = "s"
-[profile.release.package.miniz_oxide]
-opt-level = "s"
-
-# The blocking engine's parsers, domain lookup and regex machinery are used
-# only for opted-in web requests/list loading, never for rendering frames.
-# Apply the same size policy to its dependencies as to the engine itself.
-[profile.release.package.psl]
-opt-level = "s"
-[profile.release.package.regex]
-opt-level = "s"
-[profile.release.package.regex-automata]
-opt-level = "s"
-[profile.release.package.regex-syntax]
-opt-level = "s"
-[profile.release.package.aho-corasick]
-opt-level = "s"
-[profile.release.package.cssparser]
-opt-level = "s"
-[profile.release.package.selectors]
-opt-level = "s"
-[profile.release.package.idna]
-opt-level = "s"
-[profile.release.package.icu_normalizer]
-opt-level = "s"
-[profile.release.package.icu_properties]
 opt-level = "s"

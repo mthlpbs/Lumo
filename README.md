@@ -7,7 +7,7 @@
 ### Hello, island.
 
 A living island for your Windows desktop.<br>
-Your music, focus timer, files and AI companion — close at hand.
+Your music, focus timer, files and system stats — close at hand.
 
 <br>
 
@@ -36,7 +36,7 @@ Lumo sits quietly at the top of your screen and opens when you need it.
 
 - **Stays out of the way.** Over a maximized app, it hides until you hover at the top edge.
 - **Light on your PC.** Background work is opt-in. Readings only run while you can see them, and everything rests when the screen locks, the display turns off or battery saver is on.
-- **Yours.** No Lumo account. Settings, tasks, focus history and saved chats stay on your PC. MIT licensed.
+- **Yours.** No Lumo account. Settings, tasks and focus history stay on your PC. MIT licensed.
 
 <br>
 
@@ -47,21 +47,11 @@ Lumo sits quietly at the top of your screen and opens when you need it.
 <td width="50%" valign="top">
 
 ### 🎵 Music, with synced lyrics
-Control any player that uses Windows media controls. Lyrics come from LRCLIB or your own library, and the current line can stay on the closed island. Click a lyric to jump to it.
+Control any player that uses Windows media controls. Lyrics come from LRCLIB or your own library with optional word-by-word timing, and the current line can stay on the closed island. Click a lyric to jump to it.
 
 <img src="docs/brand/readme/lumo/mini-player-a2576a6eba0d.png" alt="Lumo mini player with synced lyrics and playback controls">
 
 </td>
-<td width="50%" valign="top">
-
-### 🔎 Search everything
-Scroll down over the island to find apps, Windows settings, services, PowerToys tools and VS Code commands. Pin favourites, or search the web without leaving the island.
-
-<img src="docs/brand/readme/lumo/search-c92134758acb.png" alt="Empty Search with pinned and recent apps">
-
-</td>
-</tr>
-<tr>
 <td width="50%" valign="top">
 
 ### ⏱️ Focus
@@ -70,6 +60,8 @@ A Pomodoro timer with its countdown on the closed island, a daily goal, streaks 
 <img src="docs/brand/readme/lumo/focus-1f6cacf75a00.png" alt="Lumo's Focus page with a Pomodoro session and focus history">
 
 </td>
+</tr>
+<tr>
 <td width="50%" valign="top">
 
 ### 📱 Phone Drop
@@ -78,22 +70,12 @@ Scan a QR code and send files from your phone over Wi-Fi. Lumo always asks befor
 <img src="docs/brand/readme/lumo/phone-076dea3a298b.png" alt="Phone Drop showing a local IP address, QR code and Copy link">
 
 </td>
-</tr>
-<tr>
 <td width="50%" valign="top">
 
 ### 📊 Know what your PC is doing
 CPU, GPU, memory, drives, network and battery in one place, plus optional FPS readouts over borderless full-screen games.
 
 <img src="docs/brand/readme/lumo/system-e458c29a1838.png" alt="Lumo's System page with CPU gauges, history and processes">
-
-</td>
-<td width="50%" valign="top">
-
-### ✨ Ask AI
-Open ChatGPT, Gemini, Claude or Muse right in the island, or switch on the native AI companion with your own provider and key. It's off by default.
-
-<img src="docs/brand/readme/lumo/ai-607aea43711c.png" alt="The AI workspace with a conversation and composer">
 
 </td>
 </tr>
@@ -106,12 +88,13 @@ Open ChatGPT, Gemini, Claude or Muse right in the island, or switch on the nativ
 
 | | |
 | --- | --- |
-| **Compact views** | Shift + mouse wheel over the closed island cycles Time, Performance (CPU · GPU · RAM) and Network. |
+| **Compact views** | Scroll up or down over the closed island to cycle Time, Performance (CPU · GPU · RAM) and Network. |
 | **Shelf** | Keep files and links close, then drag them into any app. |
 | **Tasks** | A small local to-do list. |
-| **Script reader** | A teleprompter beneath your webcam. Enable it from Add-ons. |
-| **Clipboard history** | Copied text kept in memory, respecting password-manager privacy markers. |
-| **Notices** | Brief volume, charging and headset notices. |
+| **Eye protector** | Optional 20-20-20 rest reminders that track active screen time, pause while you're idle and reset after five minutes away. Enable it from Add-ons. |
+| **Script reader** | A teleprompter beneath your webcam, hidden from screen shares. Enable it from Add-ons. |
+| **Clipboard history** | Copied text kept in memory, never written to disk, respecting password-manager privacy markers. Enable it from Add-ons. |
+| **Notices** | Brief volume, charging and Bluetooth device notices. |
 
 <img src="docs/brand/readme/lumo/compact-performance-5c55c5f1b14e.png" alt="Compact CPU, GPU and RAM readout with small meters, using fictional readings" width="49%"> <img src="docs/brand/readme/lumo/compact-network-a84605893881.png" alt="Compact Network view with download and upload rates, using fictional readings" width="49%">
 
@@ -145,13 +128,12 @@ Windows 10 & 11 · x64. WinGet publishing is paused; package-manager publishing 
 
 ### Your first minute
 
-| To… | Do this over the closed island |
+| To… | Do this |
 | --- | --- |
-| Open Lumo | Click it |
-| Switch pages | Scroll up/down over the header, or click a tab |
-| Search apps & settings | Mouse wheel **down**, or touchpad **right** |
-| Ask AI (when enabled) | Mouse wheel **up**, or touchpad **left** |
-| Cycle compact views | **Shift** + mouse wheel, or touchpad up/down |
+| Open Lumo | Click the closed island |
+| Cycle compact views | Scroll up or down over the closed island |
+| Switch pages | Horizontal swipe, scroll over the header tabs, or click a tab |
+| Change tracks | Scroll up or down over the Music player (when enabled) |
 | Keep it open | Click the pin |
 
 Over a maximized app, hover at the top edge to reveal the island. To open it by hover everywhere, choose **Settings › General › Open island with › Hover**. **Settings › Shortcut guide** lists every key and gesture.
@@ -165,7 +147,7 @@ Over a maximized app, hover at the top edge to reveal the island. To open it by 
 
 <br>
 
-Yes, it's free. The code is MIT licensed, and the core features need no Lumo account. Ask AI uses your own provider and API key, and that provider may charge for requests. See [PRIVACY.md](PRIVACY.md) for what each network feature sends.
+Yes, it's free. The code is MIT licensed, and Lumo needs no account. See [PRIVACY.md](PRIVACY.md) for what each optional network feature sends.
 </details>
 
 <details>
@@ -183,7 +165,7 @@ Open **Settings › About** and choose **Check for updates**. A newer release of
 
 <br>
 
-Over maximized apps, the island only appears when you hover at the top edge. The window button beside the gear can keep it visible over a particular app, and Lumo remembers that choice. **Settings › Display** controls maximized and full-screen behavior.
+Over maximized apps, the island only appears when you hover at the top edge. The window button beside Pin can keep it visible over a particular app, and Lumo remembers that choice. **Settings › Display** controls maximized and full-screen behavior.
 </details>
 
 <details>
@@ -199,7 +181,7 @@ No. The installer runs for your Windows account. Only the optional FPS readout n
 
 <br>
 
-Settings, tasks, focus history and saved chats stay on your PC. AI requests go to the provider you choose, lyrics lookups use their configured services, and enabled update checks contact this project's public GitHub releases. Phone transfers ask before accepting files. Uninstalling keeps your settings, tasks, focus history and received files. Details are in [PRIVACY.md](PRIVACY.md).
+Settings, tasks and focus history stay on your PC. Synced lyrics lookups use their configured services, and enabled update checks contact this project's public GitHub releases. Phone transfers ask before accepting files. Uninstalling keeps your settings, tasks, focus history and received files. Details are in [PRIVACY.md](PRIVACY.md).
 </details>
 
 <details>
@@ -223,19 +205,9 @@ Under **Settings › Music & lyrics**, enable **Use local lyrics** and choose yo
 
 **Save downloaded lyrics** uses the song's exact filename with a `.lrc` extension, beside the song or in a separate download folder. Existing files are kept, and ambiguous or unmatched songs are not saved.
 
-The **LRC** button controls closed-island lyrics. The mini-player button beside Pin opens a resizable lyrics player. Scroll over the expanded player to change tracks: up for previous, down for next (**Settings › Music › Scroll to change tracks**). Korean and Chinese pronunciation can appear beneath the original text.
+The **LRC** button controls closed-island lyrics. The mini-player button beside Pin opens a resizable lyrics player. Scroll over the expanded player to change tracks: up for previous, down for next (**Settings › Music & lyrics › Scroll to change tracks**). Word-by-word lyrics can highlight each word as it is sung when timed data is available. Korean and Chinese pronunciation can appear beneath the original text.
 
 Apple Music works through Windows media controls. Matched lyrics from LRCLIB and local lyric files work without an Apple Music token.
-</details>
-
-<details>
-<summary><b>Search, web and the mini browser</b></summary>
-
-<br>
-
-Typing reveals matching apps, settings and tools, with matching pins first. Right-click a result for administrator, copy-path and icon-copy actions. Optional sources (Windows services, PowerToys tools, VS Code commands) each have their own toggle in **Settings › Search**.
-
-Optional web search opens Bing, Google, DuckDuckGo or Brave inside the island, using the installed Edge WebView2 Runtime. No browser engine is bundled. `Ctrl+Enter` searches the current query; `Ctrl+L` edits the address. The mini-browser icon moves a page into a separate, resizable window that stays on top. Full details are in [the search guide](docs/search.md).
 </details>
 
 <details>
@@ -247,11 +219,15 @@ Open **Shelf › Phone**, connect both devices to the same Wi-Fi, and scan the Q
 </details>
 
 <details>
-<summary><b>AI companion</b></summary>
+<summary><b>Eye protector (20-20-20 reminders)</b></summary>
 
 <br>
 
-Turn on **AI companion** in **Add-ons**, then scroll up (mouse) or left (touchpad) over the closed island. Bring your own provider, key and models; attach images, PDFs or text documents when your model supports them. History is encrypted for your Windows account, and temporary chats are not saved. Ask AI is a prototype: provider capabilities, usage limits and charges still apply. See [setup and limits](docs/ai-companion.md) and [AI workspace details](docs/ai.md).
+Switch on **Eye protector** in **Add-ons**, or click its card to open **Settings › Eye protector**. Select **Test 5s break** to preview the reminder without resetting your session.
+
+By default, every 20 minutes of active screen time brings up a 20-second reminder to look at something at least 6 metres (20 feet) away. Optional longer breaks and reminder chimes can be turned on in Settings; sounds start off.
+
+After a minute without input, the timer discounts idle time and pauses. Return within five minutes to pick up where you left off; a longer absence starts a fresh session. Recognized video playback counts as activity, and with **Pause video during breaks** enabled, **Continue** resumes supported videos while music keeps playing.
 </details>
 
 <details>
@@ -259,7 +235,7 @@ Turn on **AI companion** in **Add-ons**, then scroll up (mouse) or left (touchpa
 
 <br>
 
-Enable **Show over games** under **System › Games**. Windows frame tracing asks for its one-time permission there. Press `Alt` + `Shift` + `F` to hide or show the readout while a game is in front. The tray menu has **Start with Windows**, **Settings** and **Exit**.
+Enable **Show over games** under **System › Games**. Windows frame tracing asks for its one-time permission there. Press `Alt` + `Shift` + `F` to hide or show the readout while a game is in front, and `Alt` + `Shift` + `S` to pause or resume Script reading when enabled. The tray menu has **Start with Windows**, **Settings** and **Exit**.
 </details>
 
 <details>

@@ -111,7 +111,6 @@ try {
     $zipName = "Lumo-$appVersion-portable.zip"
     $setupName = "Lumo-Setup-$appVersion.exe"
     Copy-Item -LiteralPath $built -Destination (Join-Path $stage 'lumo.exe')
-    Copy-Item -LiteralPath (Join-Path $root 'crates/lumo/vendor/webview2/WebView2Loader.dll') -Destination (Join-Path $stage 'WebView2Loader.dll')
     foreach ($license in @('LICENSE','THIRD-PARTY-NOTICES.txt')) { Copy-Item -LiteralPath (Join-Path $root $license) -Destination (Join-Path $stage $license) }
     # ZIP writes directly from the executable and licenses. No dist/Lumo
     # staging directory is created; the Lumo/ folder exists only in the ZIP.
@@ -128,14 +127,12 @@ try {
         $inspect = Join-Path $stage 'installer-inspection'
         New-Item -ItemType Directory -Path $inspect | Out-Null
         Run-Tool $unpack @('-t','-b',(Join-Path $stage $setupName))
-        Run-Tool $unpack @('-x','-b',"-d$inspect",(Join-Path $stage $setupName),'*lumo.exe','*WebView2Loader.dll')
+        Run-Tool $unpack @('-x','-b',"-d$inspect",(Join-Path $stage $setupName),'*lumo.exe')
         $payload = @(Get-ChildItem -LiteralPath $inspect -Filter 'lumo.exe' -File -Recurse)
         if ($payload.Count -ne 1 -or (Get-FileHash -LiteralPath $payload[0].FullName).Hash -ne (Get-FileHash -LiteralPath $built).Hash) { throw 'Setup payload differs from the built application' }
-        $loaderPayload = @(Get-ChildItem -LiteralPath $inspect -Filter 'WebView2Loader.dll' -File -Recurse)
-        if ($loaderPayload.Count -ne 1 -or (Get-FileHash -LiteralPath $loaderPayload[0].FullName).Hash -ne (Get-FileHash -LiteralPath (Join-Path $stage 'WebView2Loader.dll')).Hash) { throw 'Setup WebView2 loader differs from the verified Microsoft binary' }
     }
     Run-Tool $python @('tools/verify_packages.py','--exe',$built,'--portable',(Join-Path $stage $zipName),'--setup',(Join-Path $stage $setupName))
-    $checksums = foreach ($name in @('lumo.exe','WebView2Loader.dll',$zipName,$setupName)) {
+    $checksums = foreach ($name in @('lumo.exe',$zipName,$setupName)) {
         '{0}  {1}' -f (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash.ToLowerInvariant(),$name
     }
     $checksums | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii

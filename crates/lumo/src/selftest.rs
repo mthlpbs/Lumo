@@ -659,7 +659,7 @@ const SAMPLE_SCRIPT: &str = "Hi everyone, this one takes two minutes. Today I'll
 Drop any file on the island and it waits on the Shelf. Press the phone button, scan the code, and the file is on your phone. \
 No cable, no account, nothing to install on the phone.\n\nThat's it. Thanks for watching.";
 
-const SCENES: [Scene; 56] = [
+const SCENES: [Scene; 55] = [
     Scene::IdleClock,
     Scene::IdleEyes,
     Scene::Media,
@@ -727,7 +727,6 @@ const SCENES: [Scene; 56] = [
     Scene::MediaLyricLong,
     Scene::MediaLyricShort,
     Scene::MusicLrcOff,
-    Scene::Page(PageKind::Ai),
 ];
 
 impl Scene {
@@ -1439,7 +1438,6 @@ impl SelfTest {
     /// before each capture so clocks (track position, countdown) are pinned.
     fn apply(&self, app: &mut App, scene: Scene) {
         let now = clock::mono();
-        if matches!(scene,Scene::Page(PageKind::Ai)){app.st.ai.sites.selected=Some(crate::ai_sites::Site::ChatGpt);app.st.settings.set_addon("ai",true);}
         let st = &mut app.st;
         st.settings.idle_style = match scene {
             Scene::IdleEyes => IdleStyle::Eyes,

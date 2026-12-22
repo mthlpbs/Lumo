@@ -97,9 +97,6 @@ impl Default for EyeSettings {
 #[serde(default)]
 pub struct Settings {
     pub eyes: EyeSettings,
-    pub search: crate::search::Config,
-    pub ai: crate::ai::Config,
-    pub web: crate::web::Config,
     /// Missing in files written before versioning (treated as 0).
     #[serde(default = "version_zero")]
     pub settings_version: u32,
@@ -109,7 +106,6 @@ pub struct Settings {
     pub clock_font: ClockFont,
     pub clock_color: ClockColor,
     pub closed_scroll: bool,
-    pub mouse_wheel_shortcuts: bool,
     /// Click is the default; hover expansion is explicitly enabled in Settings.
     pub open_on_hover: bool,
     /// Delay before hover expands the island.
@@ -202,17 +198,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            search: crate::search::Config::default(),
             settings_version: SETTINGS_VERSION,
-            ai: crate::ai::Config::default(),
-            web: crate::web::Config::default(),
             theme: Theme::Classic,
             idle_style: IdleStyle::Clock,
             use_24h: true,
             clock_font: ClockFont::default(),
             clock_color: ClockColor::default(),
             closed_scroll: true,
-            mouse_wheel_shortcuts: true,
             open_on_hover: false,
             hover_delay_ms: 220,
             collapse_delay_ms: 0,
@@ -323,16 +315,12 @@ impl Settings {
     pub fn sanitized(mut self) -> Self {
         // Retired background sampling: readers sleep whenever no visible view needs them.
         self.system_history=false;
-        self.search.sanitize();
-        self.web.sanitize();
-        self.ai.mini_width=self.ai.mini_width.clamp(360,1920);
-        self.ai.mini_height=self.ai.mini_height.clamp(360,1600);
         // Retired calendar pages open Music when restoring older preferences.
         if matches!(self.start_page.trim().to_ascii_lowercase().as_str(), "today" | "calendar" | "calendars" | "ai") {
             self.start_page = "media".into();
         }
         // Retired add-ons must never restart from an older settings file.
-        self.addons.retain(|id, _| !matches!(id.as_str(), "sholat" | "ja" | "health" | "money" | "oyenza" | "ai-usage"));
+        self.addons.retain(|id, _| !matches!(id.as_str(), "sholat" | "ja" | "health" | "money" | "oyenza" | "ai-usage" | "ai"));
         // The former master switch now controls the closed island only.
         self.island_lyrics &= self.lyrics;
         self.lyrics = true;
@@ -364,14 +352,6 @@ impl Settings {
         if self.settings_version < 8 {
             self.hide_over_maximized = true;
         }
-        // v9: ad blocking is built into core and enabled by default.
-        if self.settings_version < 9 {
-            self.web.adblocking = true;
-        }
-        // v10: reset legacy auto-denied notification permissions once so sites prompt again.
-        if self.settings_version < 10 {
-            self.web.reset_legacy_notification_denies = true;
-        }
         self.settings_version = self.settings_version.max(SETTINGS_VERSION);
         // Legacy overlap-based Step aside is replaced by maximized-app rules.
         self.step_aside = false;
@@ -402,12 +382,6 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn old_profiles_enable_mouse_shortcuts_and_opt_out_is_saved() {
-        let mut s:Settings=serde_json::from_str("{}").unwrap();assert!(s.mouse_wheel_shortcuts);
-        s.mouse_wheel_shortcuts=false;
-        let restored:Settings=serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();assert!(!restored.mouse_wheel_shortcuts);
-    }
     #[test]fn compact_cycle_has_only_time_performance_and_network_and_old_usage_is_dropped(){
         assert_eq!(ClosedView::Time.step(true),ClosedView::Performance);assert_eq!(ClosedView::Performance.step(true),ClosedView::Network);assert_eq!(ClosedView::Network.step(true),ClosedView::Time);assert_eq!(ClosedView::Time.step(false),ClosedView::Network);
         let s:Settings=serde_json::from_str(r#"{"system_history":true,"addons":{"ai-usage":true},"ai_usage":{"accounts":[]}}"#).unwrap();let s=s.sanitized();assert!(!s.system_history&&!s.addon_on("ai-usage"));assert!(!serde_json::to_string(&s).unwrap().contains("ai_usage"));assert!(crate::addons::Addon::find("ai-usage").is_none());
@@ -556,9 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn ai_window_bounds_and_retired_start_page_migrate() {
-        let mut settings=Settings::default();settings.start_page="ai".into();settings.ai.mini_width=0;settings.ai.mini_height=u16::MAX;
-        let settings=settings.sanitized();assert_eq!(settings.start_page,"media");assert_eq!((settings.ai.mini_width,settings.ai.mini_height),(360,1600));
+    fn retired_browser_apps_and_ai_preferences_are_ignored_and_dropped() {
+        let raw = r#"{"start_page":"ai","mouse_wheel_shortcuts":false,"search":{"web":true,"apps":true},"ai":{"mini_width":800},"web":{"adblocking":true},"addons":{"ai":true,"script":true}}"#;
+        let settings = serde_json::from_str::<Settings>(raw).unwrap().sanitized();
+        assert_eq!(settings.start_page, "media");
+        assert!(!settings.addon_on("ai") && settings.addon_on("script"));
+        let saved = serde_json::to_string(&settings).unwrap();
+        for retired in ["\"search\"", "\"ai\"", "\"web\"", "mouse_wheel_shortcuts"] {
+            assert!(!saved.contains(retired), "should drop {retired}: {saved}");
+        }
     }
 
     #[test]
@@ -607,8 +587,6 @@ mod tests {
         // A file from a newer Lumo keeps its version.
         let s: Settings = serde_json::from_str(r#"{"settings_version":11}"#).unwrap();
         assert_eq!(s.sanitized().settings_version, 11);
-        let s: Settings = serde_json::from_str(r#"{"settings_version":9}"#).unwrap();
-        assert!(s.sanitized().web.reset_legacy_notification_denies);
     }
 
     #[test]

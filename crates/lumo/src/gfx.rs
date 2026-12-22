@@ -2094,30 +2094,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// The GPU pixels live in a transparent owned window above the island's
-    /// input window. A full-client website has no native frame behind it.
-    pub fn web_surface(&mut self,r:Rect,radius:f32){
-        unsafe{self.g.rt.PushAxisAlignedClip(&rectf(r),D2D1_ANTIALIAS_MODE_ALIASED);self.g.rt.Clear(Some(&CLEAR));self.g.rt.PopAxisAlignedClip();}
-        // Software layered windows need a nonzero alpha hit surface for their
-        // WebView child. Keep its rounded corners fully click-through.
-        if !self.on_gpu(){self.fill_rrect(r,radius,Color::black(1.0/255.0));}
-    }
-
-    /// The GPU pixels live in a transparent owned window above the island's
-    /// input window. Leave an aperture for the native WebView2 child below
-    /// it. The software path keeps one alpha step for parent hit testing.
-    pub fn web_aperture(&mut self,r:Rect,radius:f32){
-        let color=if self.on_gpu(){CLEAR}else{D2D1_COLOR_F{r:0.0,g:0.0,b:0.0,a:1.0/255.0}};
-        unsafe{self.g.rt.PushAxisAlignedClip(&rectf(r),D2D1_ANTIALIAS_MODE_ALIASED);self.g.rt.Clear(Some(&color));self.g.rt.PopAxisAlignedClip();}
-        // Restore the four outside corners after Clear (which ignores the
-        // geometric layer mask). The rounded native host clips pixels/input
-        // underneath; these antialiased curves finish the visual surface.
-        let q=radius.min(r.w/2.0).min(r.h/2.0);
-        for (x,y,sx,sy) in [(r.x,r.y,1.0,1.0),(r.right(),r.y,-1.0,1.0),(r.right(),r.bottom(),-1.0,-1.0),(r.x,r.bottom(),1.0,-1.0)] {
-            self.path(&[Seg::MoveTo(x,y),Seg::LineTo(x+sx*q,y),Seg::ArcTo(q,q,0.0,false,sx*sy<0.0,x,y+sy*q),Seg::Close],Some(Color::black(1.0)),None);
-        }
-    }
-
     /// Draw a vector icon (24×24 design grid) scaled into `r`.
     pub fn icon(&mut self, icon: Icon, r: Rect, color: Color) {
         let geoms = self.g.icon_geometry(icon);

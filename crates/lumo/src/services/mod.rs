@@ -2,9 +2,6 @@
 //! [`EventSink`]; a failing service is logged and skipped, never fatal.
 
 pub mod addons;
-pub mod ai_shortcut;
-pub mod wheel_input;
-pub mod workspace_dismiss;
 pub mod applemusic;
 pub mod applemusic_ui;
 pub mod audio;
@@ -17,8 +14,6 @@ pub mod imaging;
 pub mod lyrics;
 pub mod media;
 pub mod music_files;
-pub mod search;
-pub mod search_integrations;
 pub mod phonedrop;
 pub mod power;
 pub mod psu;

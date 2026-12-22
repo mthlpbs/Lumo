@@ -11,7 +11,7 @@
 ; survive uninstalling (only the cache in %LOCALAPPDATA%\Lumo is removed).
 
 #ifndef AppVersion
-  #define AppVersion "2026.1221.2"
+  #define AppVersion "2026.1221.3"
 #endif
 #ifndef ExeSource
   #define ExeSource "..\target\release\lumo.exe"
@@ -68,13 +68,13 @@ Name: "autostart"; Description: "Start with Windows"; GroupDescription: "Startup
 
 [Files]
 Source: "{#ExeSource}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\crates\lumo\vendor\webview2\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
 ; The shortcut the 0.1.x versions from 0.1.2 on made, before the app was renamed Lumo.
 Type: files; Name: "{autoprograms}\Oyen Poni.lnk"
 Type: files; Name: "{autoprograms}\Oyenza Studio.lnk"
+Type: files; Name: "{app}\WebView2Loader.dll"
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Comment: "Lumo"

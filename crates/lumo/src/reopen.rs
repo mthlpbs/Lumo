@@ -26,7 +26,6 @@ impl Context {
 
     pub fn page(&self, st: &AppState, now: f64) -> PageKind {
         let available = |page| match page {
-            PageKind::Ai => false,
             PageKind::Settings => false,
             PageKind::Script => st.script_on(),
             PageKind::Clipboard => st.settings.clipboard_history,
@@ -46,8 +45,7 @@ impl Context {
             PageKind::Script => st.script.active,
             _ => false,
         };
-        let recent = last != PageKind::Ai
-            && self.interaction.is_some_and(|(page, at)| page == last && now >= at && now - at <= CONTINUE_S);
+        let recent = self.interaction.is_some_and(|(page, at)| page == last && now >= at && now - at <= CONTINUE_S);
         if unfinished || recent {
             return last;
         }
@@ -78,9 +76,8 @@ mod tests {
 
     fn music() -> AppState {
         let mut st = AppState::new(Settings::default(), Store::default());
-        st.settings.set_addon("ai", true);
         st.now = 100.0;
-        st.page = PageKind::Ai;
+        st.page = PageKind::Addons;
         st.media = Some(MediaSession {
             app_id: "player".into(), app_name: "Player".into(), music_source: None,
             title: "Track".into(), artist: String::new(), album: String::new(),
@@ -114,15 +111,9 @@ mod tests {
     }
 
     #[test]
-    fn real_interaction_resumes_but_sending_yields_to_music() {
+    fn real_interaction_resumes_and_switching_clears_it() {
         let mut st = music();
         let mut context = Context::default();
-        context.interacted(PageKind::Ai, 100.0);
-        assert_eq!(context.page(&st, 110.0), PageKind::Media);
-        assert_eq!(context.page(&st, 191.0), PageKind::Media);
-        st.ai.full_open = true;
-        assert_eq!(context.page(&st, 110.0), PageKind::Media);
-        st.ai.full_open = false;
         st.page = PageKind::Tasks;
         context.interacted(st.page, 100.0);
         assert_eq!(context.page(&st, 110.0), PageKind::Tasks);
@@ -140,14 +131,13 @@ mod tests {
         st.page = PageKind::Focus;
         assert_eq!(context.page(&st, 100.0), PageKind::Focus);
         st.media = None;
-        st.page = PageKind::Ai;
+        st.page = PageKind::Addons;
         assert_eq!(context.page(&st, 100.0), PageKind::Focus);
         st.game.active = true;
         assert_eq!(context.page(&st, 100.0), PageKind::System);
         st.game.active = false;
         st.pomodoro.reset();
-        st.settings.set_addon("ai", false);
-        for page in [PageKind::Ai, PageKind::Clipboard, PageKind::Script, PageKind::Settings] {
+        for page in [PageKind::Clipboard, PageKind::Script, PageKind::Settings] {
             st.page = page;
             assert_eq!(context.page(&st, 100.0), PageKind::Media);
         }
@@ -175,9 +165,9 @@ mod tests {
         st.media_paused_at = Some(95.0);
         assert_eq!(context.page(&st, 100.0), PageKind::Media);
         st.now = 126.0;
-        assert_eq!(context.page(&st, 126.0), PageKind::Media, "normal island openings do not route to AI");
+        assert_eq!(context.page(&st, 126.0), PageKind::Addons, "pause grace expiry returns to the last available page");
         st.media.as_mut().unwrap().timeline.playing = true;
         st.settings.show_media_activity = false;
-        assert_eq!(context.page(&st, 126.0), PageKind::Media, "respect hidden media activity");
+        assert_eq!(context.page(&st, 126.0), PageKind::Addons, "respect hidden media activity");
     }
 }

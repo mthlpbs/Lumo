@@ -1,4 +1,4 @@
-"""The portable package must contain the small locator, never a browser engine."""
+"""Verify the portable package contains only the app and license files."""
 import struct
 import subprocess
 import sys
@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class PortableTests(unittest.TestCase):
-    def test_exact_payload_and_loader_integrity(self):
+    def test_exact_payload_integrity(self):
         with tempfile.TemporaryDirectory(prefix='lumo-portable-') as folder:
             folder = Path(folder)
             exe = folder / 'lumo.exe'
@@ -30,12 +30,12 @@ class PortableTests(unittest.TestCase):
             with ZipFile(archive) as source:
                 files = {name: source.read(name) for name in source.namelist()}
             self.assertEqual(sorted(files), ['Lumo/LICENSE', 'Lumo/THIRD-PARTY-NOTICES.txt',
-                                             'Lumo/WebView2Loader.dll', 'Lumo/lumo.exe'])
-            files['Lumo/WebView2Loader.dll'] = b'tampered'
+                                             'Lumo/lumo.exe'])
+            files['Lumo/LICENSE'] = b'tampered'
             with ZipFile(archive, 'w', compression=ZIP_DEFLATED) as target:
                 for name, data in files.items():
                     target.writestr(name, data)
-            with self.assertRaisesRegex(ValueError, 'loader differs'):
+            with self.assertRaisesRegex(ValueError, 'license differs'):
                 verify_packages.verify(exe, archive, setup, ROOT)
 
 
