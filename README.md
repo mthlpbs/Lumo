@@ -124,7 +124,7 @@ Choose an island that meets the top edge, or a floating pill with a little space
 | **Portable ZIP** | Extract the whole ZIP, then run `Lumo/lumo.exe`. |
 | **SHA256SUMS.txt** | Check that your download's SHA-256 matches. |
 
-Windows 10 & 11 · x64. WinGet publishing is paused; package-manager publishing currently targets Scoop only ([details](docs/package-managers.md)).
+Windows 10 & 11 · x64. Stable releases update Scoop and submit WinGet manifests for review ([details](docs/package-managers.md)).
 
 ### Your first minute
 

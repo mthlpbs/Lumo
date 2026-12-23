@@ -33,6 +33,19 @@ def fixture(tag='2026.1109.1'):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_inno_release(self):
+        release, payloads, fetch = fixture()
+        name = next(n for n in payloads if n.endswith('.exe'))
+        old = hashlib.sha256(payloads[name]).hexdigest().encode()
+        payloads[name] = b'Inno Setup Setup Data'
+        digest = hashlib.sha256(payloads[name]).hexdigest().encode()
+        payloads['SHA256SUMS.txt'] = payloads['SHA256SUMS.txt'].replace(old, digest)
+        tag = release['tag_name']
+        version, setup, portable = pm.release_assets(release, tag, fetch)
+        installer = pm.manifests(version, tag, setup, portable)[0]['mthlpbs.Lumo.installer.yaml']
+        self.assertEqual(installer['InstallerType'], 'inno')
+        self.assertNotIn('InstallerSwitches', installer)
+
     def test_workflow_enables_both_publishers(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / '.github/workflows/package-managers.yml').read_text(encoding='utf-8')
