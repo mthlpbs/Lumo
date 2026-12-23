@@ -101,6 +101,11 @@ def release_assets(release, tag, fetch=download):
         if expected.get(name) != digest:
             raise ValueError(f'SHA-256 mismatch or missing checksum: {name}')
         binaries[name] = {'url': selected[name], 'sha256': digest}
+        if name.endswith('.exe'):
+            if b'Inno Setup Setup Data' in data:
+                binaries[name]['inno'] = True
+            elif b'Nullsoft' not in data:
+                raise ValueError('Unknown installer format')
         if name.endswith('.zip'):
             with ZipFile(io.BytesIO(data)) as archive:
                 members = archive.namelist()
@@ -125,6 +130,10 @@ def manifests(version, tag, setup, portable):
                  'Installers': [{'Architecture': 'x64', 'InstallerUrl': setup['url'],
                                  'InstallerSha256': setup['sha256'].upper()}],
                  'ManifestType': 'installer', 'ManifestVersion': SCHEMA}
+    if setup.get('inno'):
+        installer['InstallerType'] = 'inno'
+        del installer['InstallerSwitches']
+        installer['AppsAndFeaturesEntries'][0]['ProductCode'] = '{6F1D2B7A-3C84-4E59-A1D6-8B2E5F0C9A47}_is1'
     locale = {**common, 'PackageLocale': 'en-US', 'Publisher': 'mthlpbs',
               'PublisherUrl': 'https://github.com/mthlpbs',
               'PublisherSupportUrl': homepage + '/issues', 'PackageName': 'Lumo',

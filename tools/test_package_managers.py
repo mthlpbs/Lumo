@@ -23,7 +23,7 @@ def fixture(tag='2026.1109.1'):
     with ZipFile(buf, 'w') as archive:
         archive.writestr('Lumo/lumo.exe', b'fixture')
         archive.writestr('Lumo/WebView2Loader.dll', b'locator fixture')
-    payloads = {setup: b'NSIS fixture', portable: buf.getvalue()}
+    payloads = {setup: b'Nullsoft fixture', portable: buf.getvalue()}
     payloads['SHA256SUMS.txt'] = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
                                        for name, data in payloads.items()).encode()
     assets = [{'name': name, 'browser_download_url': f'https://github.com/{pm.SOURCE}/releases/download/{tag}/{name}'}
@@ -33,12 +33,12 @@ def fixture(tag='2026.1109.1'):
 
 
 class ManifestTests(unittest.TestCase):
-    def test_workflow_keeps_winget_paused_even_with_credentials_and_scoop_enabled(self):
+    def test_workflow_enables_both_publishers(self):
         root = Path(__file__).resolve().parents[1]
         workflow = (root / '.github/workflows/package-managers.yml').read_text(encoding='utf-8')
-        self.assertNotIn('\n  winget:\n', workflow)
-        self.assertNotIn('WINGET_TOKEN', workflow)
-        self.assertNotIn('WINGET_TOKEN', (root / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
+        self.assertIn('\n  winget:\n', workflow)
+        self.assertIn('WINGET_TOKEN', workflow)
+        self.assertIn('WINGET_TOKEN', (root / '.github/workflows/ci.yml').read_text(encoding='utf-8'))
         self.assertIn("if: inputs.publish && needs.prepare.outputs.scoop == 'true'", workflow)
         step = workflow.split('      - name: Check package-manager configuration\n', 1)[1]
         script = step.split('        run: |\n', 1)[1].split('      - name:', 1)[0]
@@ -50,7 +50,7 @@ class ManifestTests(unittest.TestCase):
                                          'GITHUB_STEP_SUMMARY': str(summary)})
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(output.read_text().splitlines(), ['scoop=true'])
-            self.assertIn('WinGet publishing: paused', summary.read_text())
+            self.assertIn('WinGet submission enabled on publish', summary.read_text())
 
     def test_first_release_manifests_have_exact_immutable_urls_and_payload_hashes(self):
         for tag in ['2026.1109.1', 'v2026.1109.1']:
