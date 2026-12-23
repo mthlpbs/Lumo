@@ -83,6 +83,12 @@ def release_assets(release, tag, fetch=download):
     if release.get('tag_name') != tag or release.get('draft') or release.get('prerelease'):
         raise ValueError('Package managers require an exact, published stable app release')
     names = [f'Lumo-Setup-{version}.exe', f'Lumo-{version}-portable.zip', 'SHA256SUMS.txt']
+    # A separately checksummed static-CRT installer can repair an existing
+    # release without replacing the app updater's download or the Scoop ZIP.
+    standalone = f'Lumo-WinGet-{version}.exe'
+    if any(a['name'] == standalone for a in release['assets']):
+        names[0] = standalone
+        names.append(standalone + '.sha256')
     selected = {}
     for name in names:
         matches = [a for a in release['assets'] if a['name'] == name]
@@ -94,6 +100,11 @@ def release_assets(release, tag, fetch=download):
             raise ValueError(f'Unexpected download host/path for {name}')
         selected[name] = asset['browser_download_url']
     expected = checksums(fetch(selected[names[2]]))
+    if names[0] == standalone:
+        digest = checksums(fetch(selected[standalone + '.sha256']))
+        if set(digest) != {standalone}:
+            raise ValueError('Invalid WinGet installer checksum file')
+        expected[standalone] = digest[standalone]
     binaries = {}
     for name in names[:2]:
         data = fetch(selected[name])
@@ -111,11 +122,11 @@ def release_assets(release, tag, fetch=download):
                 members = archive.namelist()
                 if 'Lumo/lumo.exe' not in members:
                     raise ValueError('Portable ZIP must contain Lumo/lumo.exe')
-                # Setup and the portable ZIP ship the same executable.
+                # Only the standard installer shares the portable executable.
                 exe = archive.getinfo('Lumo/lumo.exe')
                 if exe.file_size > MAX_ASSET:
                     raise ValueError('Portable executable exceeds size limit')
-                binaries[name]['vc_runtime'] = b'vcruntime140.dll\x00' in archive.read(exe).lower()
+                binaries[names[0]]['vc_runtime'] = names[0] != standalone and ( b'vcruntime140.dll\x00' in archive.read(exe).lower())
                 for member in members:
                     path = PurePosixPath(member)
                     if path.is_absolute() or '..' in path.parts or '\\' in member or ':' in member:
@@ -135,7 +146,7 @@ def manifests(version, tag, setup, portable):
                  'Installers': [{'Architecture': 'x64', 'InstallerUrl': setup['url'],
                                  'InstallerSha256': setup['sha256'].upper()}],
                  'ManifestType': 'installer', 'ManifestVersion': SCHEMA}
-    if portable.get('vc_runtime'):
+    if setup.get('vc_runtime'):
         installer['Dependencies'] = {
             'PackageDependencies': [{'PackageIdentifier': 'Microsoft.VCRedist.2015+.x64'}]
         }

@@ -33,6 +33,25 @@ def fixture(tag='2026.1109.1', exe=b'fixture'):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_separate_static_installer(self):
+        release, data, fetch = fixture(exe=b'VCRUNTIME140.dll\x00')
+        tag = release['tag_name']
+        name = f'Lumo-WinGet-{tag}.exe'
+        data[name] = b'Nullsoft standalone'
+        data[name + '.sha256'] = f'{hashlib.sha256(data[name]).hexdigest()}  {name}\n'.encode()
+        for asset in [name, name + '.sha256']:
+            url = f'https://github.com/{pm.SOURCE}/releases/download/{tag}/{asset}'
+            release['assets'].append(dict(name=asset, browser_download_url=url))
+        version, setup, portable = pm.release_assets(release, tag, fetch)
+        winget, scoop = pm.manifests(version, tag, setup, portable)
+        installer = winget['mthlpbs.Lumo.installer.yaml']
+        self.assertNotIn('Dependencies', installer)
+        self.assertTrue(installer['Installers'][0]['InstallerUrl'].endswith('/' + name))
+        self.assertTrue(scoop['architecture']['64bit']['url'].endswith('-portable.zip'))
+        data[name] += b'changed'
+        with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+            pm.release_assets(release, tag, fetch)
+
     def test_runtime_dependency(self):
         for exe, needed in [(b'fixture', False), (b'VCRUNTIME140.dll\x00', True)]:
             release, _, fetch = fixture(exe=exe)
