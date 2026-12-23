@@ -15,13 +15,13 @@ from zipfile import ZipFile
 import package_managers as pm
 
 
-def fixture(tag='2026.1109.1'):
+def fixture(tag='2026.1109.1', exe=b'fixture'):
     version = tag.removeprefix('v')
     setup = f'Lumo-Setup-{version}.exe'
     portable = f'Lumo-{version}-portable.zip'
     buf = io.BytesIO()
     with ZipFile(buf, 'w') as archive:
-        archive.writestr('Lumo/lumo.exe', b'fixture')
+        archive.writestr('Lumo/lumo.exe', exe)
         archive.writestr('Lumo/WebView2Loader.dll', b'locator fixture')
     payloads = {setup: b'Nullsoft fixture', portable: buf.getvalue()}
     payloads['SHA256SUMS.txt'] = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n'
@@ -33,6 +33,17 @@ def fixture(tag='2026.1109.1'):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_runtime_dependency(self):
+        for exe, needed in [(b'fixture', False), (b'VCRUNTIME140.dll\x00', True)]:
+            release, _, fetch = fixture(exe=exe)
+            tag = release['tag_name']
+            version, setup, portable = pm.release_assets(release, tag, fetch)
+            installer = pm.manifests(version, tag, setup, portable)[0]['mthlpbs.Lumo.installer.yaml']
+            self.assertEqual('Dependencies' in installer, needed)
+            if needed:
+                self.assertEqual(installer['Dependencies']['PackageDependencies'],
+                                 [{'PackageIdentifier': 'Microsoft.VCRedist.2015+.x64'}])
+
     def test_inno_release(self):
         release, payloads, fetch = fixture()
         name = next(n for n in payloads if n.endswith('.exe'))
