@@ -183,6 +183,32 @@ class ManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'different metadata'):
                 pm.publish_scoop(path, 'test/bucket', 'main', 'fixture', conflict)
 
+    def test_winget_sync_targets_only_submitters_fork_without_force(self):
+        calls = []
+        fork = {'default_branch': 'master',
+                'parent': {'full_name': 'microsoft/winget-pkgs', 'default_branch': 'master'}}
+
+        def api(path, token, **kwargs):
+            self.assertEqual(token, 'fixture')
+            return {'user': {'login': 'publisher'}, 'repos/publisher/winget-pkgs': fork}[path]
+
+        def run(command, *, check, env):
+            self.assertTrue(check)
+            self.assertEqual(env['GH_TOKEN'], 'fixture')
+            calls.append(command)
+
+        pm.sync_winget_fork('fixture', api, run)
+        self.assertEqual(calls, [['gh', 'repo', 'sync', 'publisher/winget-pkgs', '--branch', 'master']])
+        fork['default_branch'] = 'custom'
+        with self.assertRaises(ValueError):
+            pm.sync_winget_fork('fixture', api, run)
+        fork = {'default_branch': 'master'}
+        with self.assertRaises(ValueError):
+            pm.sync_winget_fork('fixture', api, run)
+        fork = None
+        pm.sync_winget_fork('fixture', api, run)
+        self.assertEqual(len(calls), 1)
+
     def test_winget_duplicate_pr_or_merged_version_is_not_submitted_twice(self):
         self.assertFalse(pm.winget_needed('2026.1109.1', 'fixture', lambda *a, **k: []))
         def api(endpoint, *_args, **_kwargs):

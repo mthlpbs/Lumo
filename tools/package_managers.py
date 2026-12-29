@@ -269,6 +269,26 @@ def winget_needed(version, token, api=github):
     return True
 
 
+def sync_winget_fork(token, api=github, run=subprocess.run):
+    """Fast-forward only the submitting account's existing community fork."""
+    owner = api('user', token)['login']
+    repo = f'{owner}/winget-pkgs'
+    fork = api(f'repos/{repo}', token, missing=True)
+    if fork is None:
+        print('No existing WinGet fork. WinGetCreate will handle first-time setup.')
+        return
+    parent = fork.get('parent') or {}
+    if parent.get('full_name', '').lower() != 'microsoft/winget-pkgs':
+        raise ValueError(f'{repo} is not a fork of microsoft/winget-pkgs. Refusing to sync.')
+    branch = parent['default_branch']
+    if fork['default_branch'] != branch:
+        raise ValueError(f'Check the default branch of {repo} before submitting.')
+    print(f'Syncing {repo} ({branch}) from microsoft/winget-pkgs.', flush=True)
+    # gh refuses a non-fast-forward update. Never overwrite fork-only commits.
+    run(['gh', 'repo', 'sync', repo, '--branch', branch], check=True,
+        env={**os.environ, 'GH_TOKEN': token, 'GH_PROMPT_DISABLED': '1'})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -298,6 +318,7 @@ def main():
             if not token:
                 raise ValueError('WINGET_CREATE_GITHUB_TOKEN is required to submit')
             if winget_needed(args.version, token):
+                sync_winget_fork(token)
                 subprocess.run([str(args.tool.resolve()), 'submit', '--no-open', '--prtitle',
                                 f'New version: {PACKAGE_ID} version {args.version}',
                                 str(args.manifest_dir.resolve())], check=True)

@@ -12,7 +12,10 @@ Set WINGET_TOKEN in Actions secrets to a GitHub token that can push to the
 maintainer's winget-pkgs fork and open upstream pull requests. The Windows job
 checks the WinGetCreate download hash and passes the token via
 WINGET_CREATE_GITHUB_TOKEN. It skips versions already merged or pending under
-the generated PR title. Microsoft reviews submissions before distribution.
+the generated PR title. Before a new submission, the job uses GitHub CLI to
+fast-forward the token owner's existing winget-pkgs fork from Microsoft.
+If the branches diverge, review the fork's commits before retrying. The job
+never force-syncs the fork. Microsoft reviews submissions before distribution.
 
 After acceptance run `winget install --id mthlpbs.Lumo -e`.
 
