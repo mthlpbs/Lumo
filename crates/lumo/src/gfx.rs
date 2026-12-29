@@ -23,9 +23,11 @@
 //! monitor DPI so Direct2D does the scaling. Frames are only produced while
 //! something animates, so idle CPU stays at zero.
 
+use crate::backdrop::{BackdropHost, BackdropStatus, IslandShape};
 use crate::icons::{self, Icon};
 use lumo_core::geom::{Color, Point, Rect};
 use lumo_core::look::{self, Look};
+use lumo_core::settings::Effect;
 use lumo_core::svgpath::Seg;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -415,20 +417,41 @@ impl SoftTarget {
     }
 }
 
+enum CompHost {
+    Legacy {
+        // Declaration order is drop order: the composition target goes first, so
+        // the window falls back to its own bitmap before the device goes away.
+        _target: IDCompositionTarget,
+        _visual: IDCompositionVisual,
+        _dcomp: IDCompositionDevice,
+    },
+    WinRt(BackdropHost),
+    None,
+}
+
+unsafe fn create_legacy_host(dxgi: &IDXGIDevice, swap: &IDXGISwapChain1, hwnd: HWND) -> Result<CompHost> {
+    let dcomp = dcomp_create_device(dxgi)?;
+    let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+    let visual = dcomp.CreateVisual()?;
+    visual.SetContent(swap)?;
+    target.SetRoot(&visual)?;
+    dcomp.Commit()?;
+    Ok(CompHost::Legacy { _target: target, _visual: visual, _dcomp: dcomp })
+}
+
 /// Direct2D on a Direct3D 11 device, drawing into a flip-model swap chain
-/// that DirectComposition shows on the island window.
+/// that DirectComposition (or lazily upgraded WinRT Composition for
+/// backdrop materials) shows on the visual window.
 struct GpuTarget {
-    // Declaration order is drop order: the composition target goes first, so
-    // the window falls back to its own bitmap before the device goes away.
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
-    _dcomp: IDCompositionDevice,
+    host: CompHost,
     target_bmp: Option<ID2D1Bitmap1>,
     dc: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
     staging: Option<(ID3D11Texture2D, i32, i32)>,
     ctx: ID3D11DeviceContext,
     d3d: ID3D11Device,
+    dxgi: IDXGIDevice,
+    hwnd: HWND,
     w: i32,
     h: i32,
     warp: bool,
@@ -519,13 +542,34 @@ impl GpuTarget {
             Flags: 0,
         };
         let swap = factory.CreateSwapChainForComposition(&d3d, &desc, None)?;
-        let dcomp = dcomp_create_device(&dxgi)?;
-        let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-        let visual = dcomp.CreateVisual()?;
-        visual.SetContent(&swap)?;
-        target.SetRoot(&visual)?;
-        dcomp.Commit()?;
-        Ok(Self { _target: target, _visual: visual, _dcomp: dcomp, target_bmp: None, dc, swap, staging: None, ctx, d3d, w, h, warp, soft_adapter, adapter })
+        let host = create_legacy_host(&dxgi, &swap, hwnd)?;
+        Ok(Self { host, target_bmp: None, dc, swap, staging: None, ctx, d3d, dxgi, hwnd, w, h, warp, soft_adapter, adapter })
+    }
+
+    fn ensure_backdrop_host(&mut self) -> std::result::Result<&mut BackdropHost, String> {
+        if matches!(self.host, CompHost::WinRt(_)) {
+            let CompHost::WinRt(ref mut h) = self.host else { unreachable!() };
+            return Ok(h);
+        }
+        // Release the legacy DirectComposition target first so DWM accepts
+        // CreateDesktopWindowTarget on the same HWND.
+        self.host = CompHost::None;
+        match BackdropHost::new(self.hwnd, &self.swap, self.w, self.h) {
+            Ok(bh) => {
+                crate::pinfo!("backdrop: upgraded visual window to WinRT Composition");
+                self.host = CompHost::WinRt(bh);
+                let CompHost::WinRt(ref mut h) = self.host else { unreachable!() };
+                Ok(h)
+            }
+            Err(e) => {
+                let reason = format!("Windows Composition backdrop isn't supported on this window ({e}) — using tinted fallback.");
+                crate::pwarn!("backdrop: {reason}");
+                if let Ok(legacy) = unsafe { create_legacy_host(&self.dxgi, &self.swap, self.hwnd) } {
+                    self.host = legacy;
+                }
+                Err(reason)
+            }
+        }
     }
 
     unsafe fn resize(&mut self, w: i32, h: i32) -> Result<()> {
@@ -535,6 +579,9 @@ impl GpuTarget {
         self.swap.ResizeBuffers(3, w as u32, h as u32, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
         self.w = w;
         self.h = h;
+        if let CompHost::WinRt(ref mut bh) = self.host {
+            bh.resize(w, h);
+        }
         Ok(())
     }
 
@@ -782,6 +829,8 @@ pub struct Gfx {
     shadows: HashMap<u64, (ID2D1RadialGradientBrush, ID2D1LinearGradientBrush)>,
     /// One viewport's edge mask, made lazily and replaced on resize.
     feather: Option<([u32; 3], ID2D1LinearGradientBrush)>,
+    /// Cached failure reason if WinRT Composition upgrade failed on this GPU target.
+    backdrop_upgrade_failed: Option<String>,
     frame_no: u64,
     /// Pixels the software present copies this frame.
     dirty: RECT,
@@ -932,6 +981,7 @@ impl Gfx {
                 layers_used: 0,
                 shadows: HashMap::new(),
                 feather: None,
+                backdrop_upgrade_failed: None,
                 frame_no: 0,
                 dirty: RECT::default(),
                 soft_full: true,
@@ -1041,7 +1091,43 @@ impl Gfx {
         self.layers.clear();
         self.shadows.clear();
         self.feather = None;
+        self.backdrop_upgrade_failed = None;
         Ok(())
+    }
+
+    /// Synchronize the native Windows Composition backdrop brush and geometric
+    /// clip for the current `(effect, shape)`. Zero overhead when `Effect::Default`.
+    pub fn sync_backdrop(
+        &mut self,
+        effect: Effect,
+        shape: IslandShape,
+        visibility: f32,
+        transparency_ok: bool,
+    ) -> BackdropStatus {
+        if effect == Effect::Default {
+            if let Some(g) = self.gpu.as_mut() {
+                if let CompHost::WinRt(ref mut bh) = g.host {
+                    bh.hide();
+                }
+            }
+            return BackdropStatus::Inactive;
+        }
+        self.ensure_gpu();
+        let Some(g) = self.gpu.as_mut() else {
+            return BackdropStatus::Fallback(
+                "Native blur/Mica isn't supported on the software renderer — using tinted fallback.".into(),
+            );
+        };
+        if let Some(ref reason) = self.backdrop_upgrade_failed {
+            return BackdropStatus::Fallback(reason.clone());
+        }
+        match g.ensure_backdrop_host() {
+            Ok(bh) => bh.update(&self.d2d, effect, shape, self.dpi / 96.0, visibility, transparency_ok),
+            Err(reason) => {
+                self.backdrop_upgrade_failed = Some(reason.clone());
+                BackdropStatus::Fallback(reason)
+            }
+        }
     }
 
     /// Start (or restart) the GPU renderer when it's allowed and missing.
@@ -1411,73 +1497,7 @@ impl Gfx {
 
     /// Build Direct2D geometry from parsed SVG segments.
     pub fn path_geometry(&self, segs: &[Seg], close_fill: bool) -> Result<ID2D1PathGeometry> {
-        unsafe {
-            let geo = self.d2d.CreatePathGeometry()?;
-            let sink = geo.Open()?;
-            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
-            let mut open = false;
-            let mut cur = (0.0f32, 0.0f32);
-            let begin = if close_fill { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
-            for s in segs {
-                match *s {
-                    Seg::MoveTo(x, y) => {
-                        if open {
-                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        }
-                        sink.BeginFigure(pt(x, y), begin);
-                        open = true;
-                        cur = (x, y);
-                    }
-                    Seg::LineTo(x, y) => {
-                        if !open {
-                            sink.BeginFigure(pt(cur.0, cur.1), begin);
-                            open = true;
-                        }
-                        sink.AddLine(pt(x, y));
-                        cur = (x, y);
-                    }
-                    Seg::CubicTo(x1, y1, x2, y2, x, y) => {
-                        if !open {
-                            sink.BeginFigure(pt(cur.0, cur.1), begin);
-                            open = true;
-                        }
-                        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(x1, y1), point2: pt(x2, y2), point3: pt(x, y) });
-                        cur = (x, y);
-                    }
-                    Seg::QuadTo(x1, y1, x, y) => {
-                        if !open {
-                            sink.BeginFigure(pt(cur.0, cur.1), begin);
-                            open = true;
-                        }
-                        sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(x1, y1), point2: pt(x, y) });
-                        cur = (x, y);
-                    }
-                    Seg::ArcTo(rx, ry, rot, large, sweep, x, y) => {
-                        if !open {
-                            sink.BeginFigure(pt(cur.0, cur.1), begin);
-                            open = true;
-                        }
-                        // Flatten to Béziers ourselves: native arc support varies
-                        // between Direct2D implementations (Wine draws chords).
-                        for c in lumo_core::svgpath::arc_to_cubics(cur.0, cur.1, rx, ry, rot, large, sweep, x, y) {
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(c[0], c[1]), point2: pt(c[2], c[3]), point3: pt(c[4], c[5]) });
-                        }
-                        cur = (x, y);
-                    }
-                    Seg::Close => {
-                        if open {
-                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                            open = false;
-                        }
-                    }
-                }
-            }
-            if open {
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            }
-            sink.Close()?;
-            Ok(geo)
-        }
+        build_path_geometry(&self.d2d, segs, close_fill)
     }
 
     fn icon_geometry(&mut self, icon: Icon) -> Vec<(ID2D1PathGeometry, bool)> {
@@ -1624,6 +1644,33 @@ impl<'a> Canvas<'a> {
         unsafe { self.g.rt.FillEllipse(&e, &self.g.brush) };
     }
 
+    /// Soft 3-stop radial ambient glow (e.g. album-art backlight in Music).
+    pub fn fill_radial_glow(&mut self, center: Point, radius: f32, color: Color) {
+        if radius <= 0.0 || color.a * self.alpha <= 0.001 {
+            return;
+        }
+        let color = self.g.look.paint(color);
+        let stop = |position: f32, c: Color| D2D1_GRADIENT_STOP { position, color: d2d_color(c) };
+        let stops = [
+            stop(0.0, color),
+            stop(0.45, color.mul_alpha(0.35)),
+            stop(1.0, color.with_alpha(0.0)),
+        ];
+        unsafe {
+            let Ok(coll) = self.g.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                center: pt(center.x, center.y),
+                gradientOriginOffset: pt(0.0, 0.0),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            let Ok(brush) = self.g.rt.CreateRadialGradientBrush(&props, None, &coll) else { return };
+            brush.SetOpacity(self.alpha);
+            let e = D2D1_ELLIPSE { point: pt(center.x, center.y), radiusX: radius, radiusY: radius };
+            self.g.rt.FillEllipse(&e, &brush);
+        }
+    }
+
     pub fn stroke_circle(&mut self, c: Point, radius: f32, color: Color, width: f32) {
         self.set_brush(color);
         let e = D2D1_ELLIPSE { point: pt(c.x, c.y), radiusX: radius, radiusY: radius };
@@ -1731,6 +1778,227 @@ impl<'a> Canvas<'a> {
                 self.g.rt.FillRectangle(&rectf(m), &self.g.brush);
             }
         }
+    }
+
+    /// Draw the island's outer shadow, clipped material fill, optional
+    /// specular sheen, and glass rim for any `(Style, Theme, Effect)` combination.
+    /// `Effect::Default` and `Effect::Mica` are strictly borderless.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_island_surface(
+        &mut self,
+        floating: bool,
+        body: Rect,
+        radius: f32,
+        shoulder: f32,
+        effect: Effect,
+        visibility: f32,
+        hidden_idle: bool,
+        native_backdrop: bool,
+        mica_fallback: Option<Color>,
+    ) {
+        if hidden_idle {
+            if !floating {
+                self.notch(body, radius, shoulder, Color::black(1.0 / 255.0), None);
+            }
+            return;
+        }
+        let s = self.scale();
+        let (body, r, segs) = if floating {
+            let b = crate::pill::shape::snap(body, s);
+            let r = radius.min(b.h / 2.0).min(b.w / 2.0).max(0.0);
+            (b, r, crate::pill::shape::segments(b, r))
+        } else {
+            (body, radius, notch_segments(body, radius, shoulder))
+        };
+        let Ok(body_geo) = self.g.path_geometry(&segs, true) else {
+            return;
+        };
+        let look = self.g.look;
+        let light = look.light;
+
+        // Step A — Exterior shadow (GPU only; software layered windows treat
+        // semi-transparent pixels as hit-testable). Always mask out the interior
+        // when a translucent native backdrop is active so it never darkens Mica/Glass.
+        if self.on_gpu() && visibility > 0.01 {
+            let translucent = native_backdrop && effect != Effect::Default;
+            let base_shadow = if light { 0.45 } else if effect == Effect::Glassmorphism { 1.0 } else { 0.85 };
+            let shadow_alpha = (base_shadow * visibility).min(1.0);
+            if floating {
+                let shadow_rect = body.offset(0.0, crate::pill::shape::SHADOW_DROP);
+                if translucent {
+                    if let Some(ext_geo) = self.exterior_mask_geo(&body_geo, Rect::new(-100.0, -100.0, self.bounds().w + 200.0, self.bounds().h + 200.0)) {
+                        self.push_geom_mask(&ext_geo);
+                        self.rrect_shadow(shadow_rect, r, Color::black(shadow_alpha), &crate::pill::shape::SHADOW_RAMP);
+                        self.pop_shape_mask();
+                    }
+                } else {
+                    self.rrect_shadow(shadow_rect, r, Color::black(shadow_alpha), &crate::pill::shape::SHADOW_RAMP);
+                }
+            } else if effect == Effect::Glassmorphism {
+                let clip_bounds = Rect::new(-100.0, 0.0, self.bounds().w + 200.0, self.bounds().h + 200.0);
+                if let Some(ext_geo) = self.exterior_mask_geo(&body_geo, clip_bounds) {
+                    self.push_geom_mask(&ext_geo);
+                    self.rrect_shadow(body.offset(0.0, 2.0), r, Color::black((if light { 0.35 } else { 0.72 }) * visibility), &crate::pill::shape::SHADOW_RAMP);
+                    self.pop_shape_mask();
+                }
+            }
+        }
+
+        // Step B — Material fill + Glass sheen (strictly inside body_geo).
+        let base_fill = match effect {
+            Effect::Default => look.ground.mul_alpha(visibility.max(1.0 / 255.0)),
+            Effect::Mica => (if native_backdrop { look.ground } else { mica_fallback.unwrap_or(look.fallback_ground) }).mul_alpha(visibility),
+            Effect::Glassmorphism | Effect::LiquidCrystal => {
+                (if native_backdrop { look.ground } else { look.fallback_ground }).mul_alpha(visibility)
+            }
+        };
+        unsafe {
+            self.g.brush.SetColor(&d2d_color(base_fill.mul_alpha(self.alpha)));
+            self.g.rt.FillGeometry(&body_geo, &self.g.brush, None);
+        }
+
+        if matches!(effect, Effect::Glassmorphism | Effect::LiquidCrystal) && visibility > 0.01 {
+            let sheen_h = (body.h * 0.55).min(78.0).max(8.0);
+            let (s0, s1) = if effect == Effect::LiquidCrystal { (0.24, 0.025) } else if light { (0.32, 0.10) } else { (0.15, 0.045) };
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: d2d_color(Color::white(s0 * visibility * self.alpha)) },
+                D2D1_GRADIENT_STOP { position: 0.32, color: d2d_color(Color::white(s1 * visibility * self.alpha)) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: d2d_color(Color::white(0.0)) },
+            ];
+            unsafe {
+                if let Ok(coll) = self.g.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: pt(body.x, body.y),
+                        endPoint: pt(body.x, body.y + sheen_h),
+                    };
+                    if let Ok(brush) = self.g.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                        self.g.rt.FillGeometry(&body_geo, &brush, None);
+                    }
+                }
+            }
+        }
+
+        if effect == Effect::LiquidCrystal && visibility > 0.01 {
+            // Opposing glints and a cool inner bevel follow the moving silhouette.
+            let alpha = visibility * self.alpha;
+            let stops = [
+                (0.0, Color::white(look.border.a)),
+                (0.17, Color::rgba(0.61, 0.89, 1.0, 0.38)),
+                (0.42, Color::white(0.08)),
+                (0.68, Color::rgba(0.69, 0.61, 1.0, 0.30)),
+                (0.93, Color::white(look.border.a)),
+                (1.0, Color::rgba(0.54, 0.86, 1.0, 0.46)),
+            ].map(|(position, color)| D2D1_GRADIENT_STOP {
+                position, color: d2d_color(color.mul_alpha(alpha)),
+            });
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(body.x, body.y),
+                endPoint: pt(body.right(), body.bottom()),
+            };
+            self.push_geom_mask(&body_geo);
+            unsafe {
+                if let Ok(coll) = self.g.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                    if let Ok(brush) = self.g.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                        for (width, opacity) in [(12.0, 0.08), (6.0, 0.19), (2.4, 1.0)] {
+                            brush.SetOpacity(opacity);
+                            self.g.rt.DrawGeometry(&body_geo, &brush, width, None);
+                        }
+                    }
+                }
+            }
+            self.pop_shape_mask();
+        }
+
+        // Step C — Border: strictly none for Default and Mica; delicate bent-light
+        // specular rim for Glassmorphism only.
+        if effect == Effect::Glassmorphism && visibility > 0.01 {
+            let (top_k, bot_k) = if light { (0.65, 0.25) } else { (0.26, 0.10) };
+            if floating {
+                let w = 1.0;
+                let border_segs = crate::pill::shape::segments(body.inset(w / 2.0, w / 2.0), r - w / 2.0);
+                if let Ok(border_geo) = self.g.path_geometry(&border_segs, false) {
+                    self.stroke_geom_vertical_gradient(
+                        &border_geo,
+                        body.y,
+                        body.bottom(),
+                        Color::white((top_k * visibility).min(1.0) * self.alpha),
+                        Color::white((bot_k * visibility).min(1.0) * self.alpha),
+                        w,
+                    );
+                }
+            } else {
+                let sh = shoulder.max(0.0);
+                let cr = radius.min(body.h).min(body.w / 2.0).max(0.0);
+                let (x0, x1, y1) = (body.x, body.right(), body.bottom());
+                let top = sh.min(body.h);
+                let border_segs = [
+                    Seg::MoveTo(x0, top),
+                    Seg::LineTo(x0, (y1 - cr).max(top)),
+                    Seg::ArcTo(cr, cr, 0.0, false, false, x0 + cr, y1),
+                    Seg::LineTo(x1 - cr, y1),
+                    Seg::ArcTo(cr, cr, 0.0, false, false, x1, (y1 - cr).max(top)),
+                    Seg::LineTo(x1, top),
+                ];
+                if let Ok(border_geo) = self.g.path_geometry(&border_segs, false) {
+                    self.stroke_geom_vertical_gradient(
+                        &border_geo,
+                        body.y,
+                        body.bottom(),
+                        Color::white((top_k * visibility).min(1.0) * self.alpha),
+                        Color::white((bot_k * visibility).min(1.0) * self.alpha),
+                        1.0,
+                    );
+                }
+            }
+        }
+    }
+
+    fn stroke_geom_vertical_gradient(&mut self, geo: &ID2D1PathGeometry, y0: f32, y1: f32, top: Color, bot: Color, width: f32) {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: d2d_color(top) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: d2d_color(bot) },
+        ];
+        unsafe {
+            if let Ok(coll) = self.g.rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(0.0, y0),
+                    endPoint: pt(0.0, y1.max(y0 + 1.0)),
+                };
+                if let Ok(brush) = self.g.rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    self.g.rt.DrawGeometry(geo, &brush, width, &self.g.round_stroke);
+                }
+            }
+        }
+    }
+
+    fn exterior_mask_geo(&self, body_geo: &ID2D1PathGeometry, outer: Rect) -> Option<ID2D1Geometry> {
+        unsafe {
+            let rect_geo = self.g.d2d.CreateRectangleGeometry(&rectf(outer)).ok()?;
+            let out_geo = self.g.d2d.CreatePathGeometry().ok()?;
+            let sink = out_geo.Open().ok()?;
+            rect_geo
+                .CombineWithGeometry(body_geo, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)
+                .ok()?;
+            sink.Close().ok()?;
+            out_geo.cast().ok()
+        }
+    }
+
+    fn push_geom_mask(&mut self, geom: &ID2D1Geometry) {
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS {
+                contentBounds: D2D_RECT_F { left: -1.0e7, top: -1.0e7, right: 1.0e7, bottom: 1.0e7 },
+                geometricMask: ManuallyDrop::new(Some(geom.clone())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS_NONE,
+            };
+            self.g.rt.PushLayer(&params, None::<&ID2D1Layer>);
+            drop(ManuallyDrop::into_inner(params.geometricMask));
+        }
+        self.g.mask_stack.push(true);
     }
 
     /// The island silhouette: flat top flush with the screen edge, concave
@@ -2216,6 +2484,77 @@ impl<'a> Canvas<'a> {
             }
         }
         r
+    }
+}
+
+/// Build Direct2D geometry from parsed SVG segments using `d2d`.
+pub fn build_path_geometry(d2d: &ID2D1Factory, segs: &[Seg], close_fill: bool) -> Result<ID2D1PathGeometry> {
+    unsafe {
+        let geo = d2d.CreatePathGeometry()?;
+        let sink = geo.Open()?;
+        sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+        let mut open = false;
+        let mut cur = (0.0f32, 0.0f32);
+        let begin = if close_fill { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
+        for s in segs {
+            match *s {
+                Seg::MoveTo(x, y) => {
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    }
+                    sink.BeginFigure(pt(x, y), begin);
+                    open = true;
+                    cur = (x, y);
+                }
+                Seg::LineTo(x, y) => {
+                    if !open {
+                        sink.BeginFigure(pt(cur.0, cur.1), begin);
+                        open = true;
+                    }
+                    sink.AddLine(pt(x, y));
+                    cur = (x, y);
+                }
+                Seg::CubicTo(x1, y1, x2, y2, x, y) => {
+                    if !open {
+                        sink.BeginFigure(pt(cur.0, cur.1), begin);
+                        open = true;
+                    }
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(x1, y1), point2: pt(x2, y2), point3: pt(x, y) });
+                    cur = (x, y);
+                }
+                Seg::QuadTo(x1, y1, x, y) => {
+                    if !open {
+                        sink.BeginFigure(pt(cur.0, cur.1), begin);
+                        open = true;
+                    }
+                    sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT { point1: pt(x1, y1), point2: pt(x, y) });
+                    cur = (x, y);
+                }
+                Seg::ArcTo(rx, ry, rot, large, sweep, x, y) => {
+                    if !open {
+                        sink.BeginFigure(pt(cur.0, cur.1), begin);
+                        open = true;
+                    }
+                    // Flatten to Béziers ourselves: native arc support varies
+                    // between Direct2D implementations (Wine draws chords).
+                    for c in lumo_core::svgpath::arc_to_cubics(cur.0, cur.1, rx, ry, rot, large, sweep, x, y) {
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: pt(c[0], c[1]), point2: pt(c[2], c[3]), point3: pt(c[4], c[5]) });
+                    }
+                    cur = (x, y);
+                }
+                Seg::Close => {
+                    if open {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                }
+            }
+        }
+        if open {
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+        sink.Close()?;
+        Ok(geo)
     }
 }
 

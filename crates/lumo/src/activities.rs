@@ -229,6 +229,9 @@ pub fn is_live(m: &Mode, st: &AppState) -> bool {
         return live;
     }
     let Some(media) = st.media.as_ref() else { return false };
+    if st.power.saver || (st.settings.music_visualizer && st.spectrum_live) {
+        return false;
+    }
     match m {
         Mode::Activity(Activity::Media) | Mode::Activity(Activity::MediaTimer) => media.is_playing(),
         _ => false,
@@ -340,15 +343,28 @@ pub fn draw_eyes(ui: &mut Ui, st: &AppState, cx: f32, cy: f32, look: f32) {
     }
 }
 
-/// Little equalizer (4 bars): animated while playing, low and static when paused.
-fn equalizer(ui: &mut Ui, r: Rect, color: Color, playing: bool, t: f64) {
+/// Little equalizer (4 bars): live audio-reactive amplifier bars when
+/// enabled and available, original smooth wave animation when off (or while
+/// loopback isn't live yet), static calm bars on battery saver, and low/static
+/// when paused.
+fn equalizer(ui: &mut Ui, r: Rect, color: Color, playing: bool, st: &AppState) {
+    const STILL: [f32; 4] = [0.45, 0.85, 0.35, 0.65];
     let n = 4;
     let gap = 2.5;
     let bw = (r.w - gap * (n as f32 - 1.0)) / n as f32;
+    let moving = playing && !st.power.saver;
     for i in 0..n {
-        let phase = t * (5.0 + i as f64 * 1.3) + i as f64 * 1.7;
-        let amp = if playing { 0.35 + 0.65 * (0.5 + 0.5 * phase.sin()) as f32 } else { 0.25 };
-        let h = (r.h * amp).max(3.0);
+        let h = if !playing {
+            (r.h * 0.25).max(3.0)
+        } else if !moving {
+            (r.h * STILL[i]).max(3.0)
+        } else if st.settings.music_visualizer && st.spectrum_live {
+            3.0 + (r.h - 3.0) * st.spectrum[i].clamp(0.0, 1.0)
+        } else {
+            let phase = st.now * (5.0 + i as f64 * 1.3) + i as f64 * 1.7;
+            let amp = 0.35 + 0.65 * (0.5 + 0.5 * phase.sin()) as f32;
+            (r.h * amp).max(3.0)
+        };
         let x = r.x + i as f32 * (bw + gap);
         ui.c.fill_rrect(Rect::new(x, r.center().y - h / 2.0, bw, h), bw / 2.0, color);
     }
@@ -423,14 +439,18 @@ pub fn draw_music(ui: &mut Ui, st: &mut AppState, body: Rect, words: bool) {
     let cy = body.center().y;
     let art = Rect::new(body.x + 12.0, cy - 11.0, 22.0, 22.0);
     let playing = st.media.as_ref().is_some_and(|m| m.is_playing());
-    art_or_icon(ui, st, art, playing);
-    let eq = Rect::new(body.right() - 34.0, cy - 8.0, 20.0, 16.0);
     let sings = words && crate::pill::lyric::sings(st);
+    let show_art = !sings || st.settings.island_lyrics_art;
+    if show_art {
+        art_or_icon(ui, st, art, playing);
+    }
+    let eq = Rect::new(body.right() - 34.0, cy - 8.0, 20.0, 16.0);
     let alpha = if sings { 1.0 } else { peek_alpha(st, body.w) };
-    equalizer(ui, eq, st.media_accent(), playing, st.now);
+    equalizer(ui, eq, st.media_accent(), playing, st);
     if sings {
         use crate::pill::media::{middle, PAUSED_TEXT, TEXT_CLEAR};
-        middle(ui, st, body, art.right() + TEXT_CLEAR, eq.x - TEXT_CLEAR, if playing { 1.0 } else { PAUSED_TEXT });
+        let text_left = if show_art { art.right() + TEXT_CLEAR } else { body.x + 14.0 };
+        middle(ui, st, body, text_left, eq.x - TEXT_CLEAR, if playing { 1.0 } else { PAUSED_TEXT });
     } else if alpha > 0.01 {
         draw_peek(ui, st, art.right() + 10.0, eq.x - 10.0, body, alpha);
     }
@@ -771,17 +791,23 @@ mod tests {
     #[test]
     fn music_readings_keep_classic_two_rows_and_pill_one_row() {
         use lumo_core::romanize::Ruby;
-        use lumo_core::settings::Theme;
+        use lumo_core::settings::Style;
         let media = Mode::Activity(Activity::Media);
         let mut st = playing(Some("[00:10.00]紙の舟よ\n[00:14.00]Paper boats\n"));
         assert_eq!(geom(&media, &st).h, 32.0, "no readings: one row");
         st.lyrics.ruby = vec![vec![Ruby { text: "紙の舟よ".into(), roman: "kami no fune yo".into() }], Vec::new()];
-        for (theme, height) in [(Theme::Classic, crate::pill::media::H_READS), (Theme::Pill, 32.0)] {
-            st.settings.theme = theme;
-            assert_eq!(geom(&media, &st).h, height, "{theme:?}");
+        for (style, height) in [(Style::Classic, crate::pill::media::H_READS), (Style::Pill, 32.0)] {
+            st.settings.style = style;
+            assert_eq!(geom(&media, &st).h, height, "{style:?}");
         }
         // Readings switched off: one row again, as for a song without them.
         st.settings.lyrics_pronunciation = false;
+        assert_eq!(geom(&media, &st).h, 32.0);
+        // Back on, moving onto the English line collapses Classic to one row.
+        st.settings.lyrics_pronunciation = true;
+        st.settings.style = Style::Classic;
+        assert_eq!(geom(&media, &st).h, crate::pill::media::H_READS);
+        st.now = 3.0; // position 15.0s -> "Paper boats" (no reading)
         assert_eq!(geom(&media, &st).h, 32.0);
     }
 

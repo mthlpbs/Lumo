@@ -25,7 +25,9 @@ use lumo_core::frametime::{ambient_divisor, MotionStats};
 #[cfg(test)]#[path="closed_checks.rs"]mod closed_checks;
 use lumo_core::geom::{palette, Color, Point, Rect};
 use lumo_core::phonedrop::{Event as PhoneEvent, QrMatrix};
-use lumo_core::settings::{IdleStyle, Settings, Theme};
+use lumo_core::settings::{Effect, IdleStyle, Settings, Theme};
+#[cfg(test)]
+use lumo_core::settings::Style;
 use lumo_core::settings::MonitorChoice;
 use lumo_core::store::{load_json, parse_json, save_json_atomic, LoadOutcome, Store};
 use std::cell::{Cell, RefCell};
@@ -56,6 +58,8 @@ const TIMER_RAISE: usize = 9;
 const TIMER_PEEK: usize = 10;
 /// The next read of the update file (`crate::updates`).
 const TIMER_UPDATE: usize = 11;
+/// One-shot wake for AI usage time-only alerts (Reset / ResetSoon / RunoutSoon).
+const TIMER_AI_USAGE: usize = 12;
 /// Show over games: how long the readout shows over a game, the least time
 /// between two peeks for a frame-rate drop, and Alt+Shift+F's id.
 const PEEK_S: f64 = 5.0;
@@ -338,6 +342,14 @@ pub struct App {
     /// the last frame, then ms from vblank to drawing, to draw, to present
     /// and to update the hit mask.
     trace: Vec<(u32, [f32; 4])>,
+    /// Whether Windows allows transparency effects (updated on WM_SETTINGCHANGE).
+    transparency_ok: bool,
+    /// Whether Windows apps use Light mode (updated on WM_SETTINGCHANGE).
+    system_light: bool,
+    /// Lazy wallpaper-derived opaque tint used only when Mica is in fallback mode.
+    mica_fallback_tint: Option<Color>,
+    /// Event-driven AI usage watcher (None while add-on or all providers are off).
+    ai_usage_svc: Option<services::aiusage::AiUsageService>,
     /// DWM's counters when the morph began (refreshes, frames composed,
     /// frames missed), to tell our dropped frames from the compositor's.
     dwm_at_start: Option<(u64, u64, u64)>,
@@ -363,6 +375,8 @@ pub struct App {
     /// The System page's sampler thread: from the start while its history is
     /// kept (`Settings::system_history`), else from the first time the page opens.
     sysmon: Option<services::sysmon::SysMon>,
+    /// Lazy WASAPI loopback visualizer, started only while playing + visible + enabled.
+    visualizer: Option<services::visualizer::Visualizer>,
     /// The System page is open (its readings come each second).
     sysmon_on: bool,
     sysmon_compact: bool,
@@ -514,10 +528,10 @@ impl App {
         st.now = clock::mono();
         st.local = clock::local_now();
         st.unix = clock::unix_now();
-        st.accent = theme_accent(st.settings.theme);
+        st.accent = services::system_accent().unwrap_or(palette::BLUE);
         let mode = Mode::Idle;
         let mut island = Island::new(activities::geom(&mode, &st));
-        island.set_floating(pill::on(st.settings.theme).then_some(pill::TOP_GAP));
+        island.set_floating(pill::on(st.settings.style).then_some(pill::TOP_GAP));
         let clock = FrameClock::start(SendHwnd::new(hwnd), monitor.handle);
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let selftest = selftest_dir.map(selftest::SelfTest::new);
@@ -555,6 +569,10 @@ impl App {
             motions_logged: 0,
             hitch_logged_at: f64::NEG_INFINITY,
             trace: Vec::new(),
+            transparency_ok: crate::backdrop::transparency_enabled(),
+            system_light: crate::backdrop::system_uses_light_theme(),
+            mica_fallback_tint: None,
+            ai_usage_svc: None,
             dwm_at_start: None,
             log_queue: Vec::new(),
             capture_next: false,
@@ -568,6 +586,7 @@ impl App {
             covered_by: HashSet::new(),
             shown: false,
             sysmon: None,
+            visualizer: None,
             sysmon_on: false,
             sysmon_compact: false,
             sysmon_rest: lumo_core::sysmon::Rest::default(),
@@ -634,6 +653,8 @@ impl App {
                 self.schedule_update();
                 self.fetch_setup();
             }
+            self.sync_ai_usage_service();
+            self.schedule_ai_usage();
         }
         if let Err(e) = dragdrop::register(self.hwnd, self.sink.clone()) {
             pwarn!("drop target registration failed: {e}");
@@ -664,6 +685,9 @@ impl App {
         }
         if let Some(t) = self.tray.take() {
             t.remove();
+        }
+        if let Some(s) = self.ai_usage_svc.take() {
+            s.stop();
         }
         if let Some(s) = self.services.take() {
             s.stop(self.helper);
@@ -988,14 +1012,64 @@ impl App {
                 self.collapse();
                 Some(LRESULT(0))
             }
-            WM_RBUTTONUP | WM_CONTEXTMENU => Some(LRESULT(0)),
+            WM_CONTEXTMENU => Some(LRESULT(0)),
+            WM_RBUTTONUP => {
+                // Two-finger tap on a touchpad (or right-click) toggles Play/Pause over Music.
+                if !self.locked && !self.display_off {
+                    let p = self.mouse_dip(lp);
+                    let body = self.island.body_rect_at(self.cx);
+                    let over_music = if self.expanded {
+                        self.st.page == PageKind::Media && (lp == LPARAM(0) || body.contains(p))
+                    } else {
+                        matches!(self.mode, Mode::Activity(activities::Activity::Media | activities::Activity::MediaTimer))
+                            && (lp == LPARAM(0) || body.contains(p))
+                    };
+                    if over_music && self.st.media.as_ref().is_some_and(|m| m.can_play_pause) {
+                        pages::media::push_media(&mut self.st, MediaCmd::PlayPause);
+                        self.run_commands(deferred);
+                        self.request_frame();
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_MOUSEHWHEEL => {
                 let delta = (wp.0 >> 16) as u16 as i16;
                 if self.locked || self.display_off { return Some(LRESULT(0)); }
-                if self.expanded {
-                    if let Some(forward)=self.wheel_pager.feed(delta,clock::mono()) {
-                        self.set_page(pages::step_tab(self.st.page,&self.st,forward));self.request_frame();
+                let mut p_opt = None;
+                if lp != LPARAM(0) {
+                    let mut pt = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
+                    unsafe { let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt); }
+                    let scale = self.gfx.scale();
+                    p_opt = Some(Point::new(pt.x as f32 / scale, pt.y as f32 / scale));
+                }
+                let body = self.island.body_rect_at(self.cx);
+                if !self.expanded {
+                    let over = p_opt.is_none_or(|p| body.contains(p));
+                    if over && self.st.media.is_some() {
+                        if let Some(next) = self.music_wheel.feed(delta, clock::mono()) {
+                            let allowed = self.st.media.as_ref().is_some_and(|m| if next { m.can_next } else { m.can_prev });
+                            if allowed {
+                                pages::media::push_media(&mut self.st, if next { MediaCmd::Next } else { MediaCmd::Prev });
+                                self.run_commands(deferred);
+                            }
+                            self.request_frame();
+                        }
                     }
+                } else if self.st.page == PageKind::Media && self.st.media.is_some() && !self.input.down
+                    && p_opt.is_some_and(|p| crate::pill::music::player_rect(&self.st, pages::content_area(body)).contains(p))
+                {
+                    // Left-to-right (delta > 0) = Next track; right-to-left (delta < 0) = Previous track.
+                    if let Some(next) = self.music_wheel.feed(delta, clock::mono()) {
+                        let allowed = self.st.media.as_ref().is_some_and(|m| if next { m.can_next } else { m.can_prev });
+                        if allowed {
+                            pages::media::push_media(&mut self.st, if next { MediaCmd::Next } else { MediaCmd::Prev });
+                            self.run_commands(deferred);
+                        }
+                        self.request_frame();
+                    }
+                } else if let Some(forward) = self.wheel_pager.feed(delta, clock::mono()) {
+                    self.set_page(pages::step_tab(self.st.page, &self.st, forward));
+                    self.request_frame();
                 }
                 Some(LRESULT(0))
             }
@@ -1095,6 +1169,15 @@ impl App {
                 if msg == WM_SETTINGCHANGE {
                     if let Some(a) = services::system_accent() {
                         self.st.accent = a;
+                    }
+                    self.transparency_ok = crate::backdrop::transparency_enabled();
+                    let was_light = self.system_light;
+                    self.system_light = crate::backdrop::system_uses_light_theme();
+                    self.mica_fallback_tint = None;
+                    if self.st.settings.effect != Effect::Default
+                        || (self.st.settings.theme == Theme::Auto && was_light != self.system_light)
+                    {
+                        self.request_frame();
                     }
                 }
                 Some(LRESULT(0))
@@ -1274,6 +1357,19 @@ impl App {
                 self.schedule_minute_timer();
                 self.close_idle_phone();
             }
+            TIMER_AI_USAGE => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_AI_USAGE);
+                }
+                if self.st.settings.ai_usage.enabled && !self.locked && !self.display_off {
+                    let alerts = self.st.store.ai_usage.evaluate_due(&self.st.settings.ai_usage, self.st.unix);
+                    if !alerts.is_empty() {
+                        self.dispatch_ai_alerts(alerts);
+                        unsafe { SetTimer(self.hwnd, TIMER_SAVE, 800, None); }
+                    }
+                    self.schedule_ai_usage();
+                }
+            }
             TIMER_TRAY => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_TRAY);
@@ -1407,7 +1503,11 @@ impl App {
                     && p.y >= 0.0 && p.y < body.y + pages::HEADER_H;
                 if !self.expanded && self.st.settings.closed_scroll && body.contains(p) {
                     if let Some(next)=self.wheel_pager.feed_vertical(delta,clock::mono()){
-                        self.st.closed_view=self.st.closed_view.step(next);self.request_frame();
+                        let show_ai = self.st.settings.ai_usage.enabled
+                            && self.st.settings.ai_usage.compact_view
+                            && self.st.settings.ai_usage.active().next().is_some();
+                        self.st.closed_view=self.st.closed_view.step_with_ai(next, show_ai);
+                        self.request_frame();
                     }
                 } else if over_header {
                     self.music_wheel=Default::default();
@@ -1454,11 +1554,48 @@ impl App {
             self.schedule_update();
             self.fetch_setup();
         }
+        let look_changed = before.style != self.st.settings.style
+            || before.theme != self.st.settings.theme
+            || before.effect != self.st.settings.effect;
+        if look_changed {
+            self.mica_fallback_tint = None;
+            if let Some(window) = self.settings_window.as_ref() {
+                window.invalidate();
+            }
+            self.request_frame();
+        }
+        if before.eyes != self.st.settings.eyes {
+            self.eyes.on_settings_changed(&self.st.settings.eyes, self.st.now);
+            self.request_frame();
+        }
+        if before.ai_usage != self.st.settings.ai_usage {
+            if !self.st.settings.ai_usage.enabled || self.st.settings.ai_usage.active().next().is_none() {
+                if self.st.page == PageKind::Usage && !self.st.settings.ai_usage.enabled {
+                    self.set_page(PageKind::Addons);
+                }
+                if self.st.closed_view == lumo_core::settings::ClosedView::Ai {
+                    self.st.closed_view = lumo_core::settings::ClosedView::Time;
+                }
+            } else if !self.st.settings.ai_usage.compact_view && self.st.closed_view == lumo_core::settings::ClosedView::Ai {
+                self.st.closed_view = lumo_core::settings::ClosedView::Time;
+            }
+            // Drop any active notice belonging to a provider that was just turned off.
+            if let Some((ref wid, _)) = self.st.notice.as_ref().and_then(|n| n.ai_window.clone()) {
+                if !self.st.settings.ai_usage.enabled || !self.st.settings.ai_usage.provider(wid.provider).enabled {
+                    self.st.notice = None;
+                }
+            }
+            if self.selftest.is_none() {
+                self.sync_ai_usage_service();
+            }
+            self.schedule_ai_usage();
+        }
+        if before.music_visualizer != self.st.settings.music_visualizer {
+            self.sync_visualizer();
+            self.request_frame();
+        }
         let now = &self.st.settings;
         if before.music_scroll_tracks!=now.music_scroll_tracks {self.music_wheel=Default::default();}
-        if before.theme != now.theme {
-            self.st.accent = theme_accent(now.theme);
-        }
         if before.hide_in_fullscreen != now.hide_in_fullscreen {
             // Apply at once: show the island over the full-screen app, or hide it.
             self.on_event(AppEvent::Fullscreen(self.fullscreen_on));
@@ -1466,6 +1603,10 @@ impl App {
         if before.step_aside != self.st.settings.step_aside && self.selftest.is_none() {
             // Step aside starts or stops watching the top of the screen.
             self.sync_top_watch();
+        }
+        if before.music_visualizer != self.st.settings.music_visualizer {
+            self.sync_visualizer();
+            self.request_frame();
         }
         let now = &self.st.settings;
         if before.clipboard_history && !now.clipboard_history {
@@ -1540,7 +1681,9 @@ impl App {
         let s = &mut self.st.settings;
         match cmd {
             ToggleIdleStyle(style) => s.idle_style = style,
+            SetStyle(style) => s.style = style,
             SetTheme(theme) => s.theme = theme,
+            SetEffect(effect) => s.effect = effect,
             ToggleClipboard => s.clipboard_history = !s.clipboard_history,
             ToggleSystemHistory => s.system_history = false,
             ToggleLyrics => s.island_lyrics = !s.island_lyrics,
@@ -1747,6 +1890,13 @@ impl App {
                     }
                 }
             }
+            AppEvent::Spectrum(bands) => {
+                if self.visualizer.is_some() && self.st.settings.music_visualizer {
+                    self.st.spectrum = bands;
+                    self.st.spectrum_live = true;
+                    self.request_frame();
+                }
+            }
             AppEvent::Volume { level, muted } => {
                 let first = !self.st.volume.known;
                 self.st.volume = crate::state::VolumeState { level, muted, known: true };
@@ -1914,6 +2064,12 @@ impl App {
                 self.request_frame();
             }
             AppEvent::Log(s) => pinfo!("{s}"),
+            AppEvent::AiUsage(snap) => {
+                if !self.st.settings.ai_usage.enabled || !self.st.settings.ai_usage.provider(snap.provider).enabled {
+                    return;
+                }
+                self.ingest_ai_snapshot(snap);
+            }
         }
         if let Some(before) = media_before {
             self.after_media_change(before, now);
@@ -1969,7 +2125,11 @@ impl App {
     fn open_island(&mut self) {
         if !self.expanded {
             self.st.now = clock::mono();
-            let page = if self.st.closed_view!=lumo_core::settings::ClosedView::Time{PageKind::System}else{self.reopen.page(&self.st, self.st.now)};
+            let page = match self.st.closed_view {
+                lumo_core::settings::ClosedView::Ai => PageKind::Usage,
+                lumo_core::settings::ClosedView::Time => self.reopen.page(&self.st, self.st.now),
+                _ => PageKind::System,
+            };
             // Automatic routing must not write a new remembered preference.
             self.apply_page(page, false);
         }
@@ -2085,6 +2245,31 @@ impl App {
         }
     }
 
+    fn sync_visualizer(&mut self) {
+        let playing = self.st.media.as_ref().is_some_and(|m| m.is_playing());
+        let shows_eq = matches!(self.mode, Mode::Activity(activities::Activity::Media));
+        let want = self.selftest.is_none()
+            && self.st.settings.music_visualizer
+            && playing
+            && shows_eq
+            && !self.locked
+            && !self.display_off
+            && !self.st.power.saver
+            && !self.fullscreen_hidden
+            && !self.st.aside;
+        if want {
+            if self.visualizer.is_none() {
+                match services::visualizer::Visualizer::start(self.sink.clone()) {
+                    Ok(v) => self.visualizer = Some(v),
+                    Err(e) => pwarn!("visualizer: unavailable ({e})"),
+                }
+            }
+        } else if self.visualizer.take().is_some() {
+            self.st.spectrum = [0.0; 4];
+            self.st.spectrum_live = false;
+        }
+    }
+
     fn sync_system_views(&mut self){
         let rest=self.locked||self.display_off||self.st.power.saver||self.fullscreen_hidden||self.widgets_open;
         let compact=!rest&&!self.expanded&&matches!(self.target_mode(),Mode::Readout(_));
@@ -2121,6 +2306,9 @@ impl App {
         self.sysmon_rest = rest;
         if let Some(s) = &self.sysmon {
             s.rest(rest);
+        }
+        if let Some(ai) = &self.ai_usage_svc {
+            ai.set_resting(self.locked || self.display_off || self.st.power.saver);
         }
         if !lumo_core::sysmon::reads(self.sysmon_on||self.sysmon_compact, self.st.game.active, false, rest) {
             self.st.system.clear();
@@ -2389,7 +2577,7 @@ impl App {
     /// event of their own, so a few more checks follow over the next two
     /// seconds. (Exclusive full-screen still covers every window.)
     fn start_raises(&mut self) {
-        if !self.shown || self.fullscreen_hidden || self.widgets_open || self.settings_in_front() {
+        if !self.shown || self.fullscreen_hidden || self.widgets_open {
             return;
         }
         self.raise_if_covered();
@@ -2402,7 +2590,7 @@ impl App {
     /// Raises the island when a window sits above it or it lost its topmost
     /// style, and logs each culprit once.
     fn raise_if_covered(&mut self) {
-        if self.fullscreen_hidden || self.widgets_open || self.settings_in_front() { return; }
+        if self.fullscreen_hidden || self.widgets_open { return; }
         let topmost = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize != 0;
         let above = services::fullscreen::window_above(self.hwnd);
         if topmost && above.is_none() {
@@ -2421,14 +2609,119 @@ impl App {
 
     /// Top of the topmost band, without taking the focus.
     fn raise_topmost(&self) {
-        if self.fullscreen_hidden || self.widgets_open || self.settings_in_front() { return; }
+        if self.fullscreen_hidden || self.widgets_open { return; }
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
-    fn settings_in_front(&self) -> bool {
-        self.settings_window.as_ref().is_some_and(|window| window.has_open_priority())
+    fn effective_light(&self) -> bool {
+        match self.st.settings.theme {
+            Theme::Dark => false,
+            Theme::Light => true,
+            Theme::Auto => self.system_light,
+        }
+    }
+
+    fn sync_ai_usage_service(&mut self) {
+        let cfg = &self.st.settings.ai_usage;
+        let should_run = cfg.enabled && cfg.active().next().is_some();
+        let resting = self.locked || self.display_off || self.st.power.saver;
+        match (should_run, self.ai_usage_svc.as_mut()) {
+            (true, Some(svc)) => {
+                svc.set_resting(resting);
+                svc.reconfigure(cfg.clone());
+            }
+            (true, None) => {
+                self.ai_usage_svc = services::aiusage::AiUsageService::start(self.sink.clone(), cfg.clone(), resting);
+            }
+            (false, Some(_)) => {
+                if let Some(svc) = self.ai_usage_svc.take() {
+                    svc.stop();
+                }
+            }
+            (false, None) => {}
+        }
+    }
+
+    fn local_utc_offset_secs(&self) -> i64 {
+        let l = &self.st.local;
+        let local_secs = i64::from(l.hour) * 3600 + i64::from(l.minute) * 60 + i64::from(l.second);
+        let utc_secs = self.st.unix.rem_euclid(86_400);
+        let mut diff = local_secs - utc_secs;
+        if diff > 43_200 { diff -= 86_400; }
+        if diff < -43_200 { diff += 86_400; }
+        diff
+    }
+
+    fn ingest_ai_snapshot(&mut self, snap: lumo_core::aiusage::ProviderSnapshot) {
+        let alerts = self.st.store.ai_usage.ingest(snap, &self.st.settings.ai_usage, self.st.unix);
+        self.dispatch_ai_alerts(alerts);
+        unsafe { SetTimer(self.hwnd, TIMER_SAVE, 800, None); }
+        self.schedule_ai_usage();
+        self.request_frame();
+    }
+
+    fn dispatch_ai_alerts(&mut self, alerts: Vec<lumo_core::aiusage::Alert>) {
+        use lumo_core::aiusage::{fmt_duration, fmt_hhmm, Alert};
+        let off = self.local_utc_offset_secs();
+        let mut chimed = false;
+        for alert in alerts {
+            match alert {
+                Alert::Threshold { window, pct } => {
+                    let color = if pct >= 90 { palette::ORANGE } else { palette::YELLOW };
+                    let resets_at = self.st.store.ai_usage.snapshot(window.provider)
+                        .and_then(|s| s.windows.iter().find(|w| w.id() == window))
+                        .map(|w| w.resets_at)
+                        .unwrap_or(0);
+                    let title = format!("{} at {pct}%", window.display_label());
+                    let sub = if resets_at > 0 { format!("resets {}", fmt_hhmm(resets_at, off)) } else { String::new() };
+                    self.st.notify_ai(Icon::Sparkles, color, title, sub, 8.0, window, resets_at);
+                }
+                Alert::RunoutSoon { window, at, resets_at } => {
+                    let title = format!("{} runs out ~{}", window.display_label(), fmt_hhmm(at, off));
+                    let sub = if resets_at > 0 { format!("resets {}", fmt_hhmm(resets_at, off)) } else { String::new() };
+                    self.st.notify_ai(Icon::Sparkles, palette::ORANGE, title, sub, 8.0, window, resets_at);
+                }
+                Alert::Exhausted { window, resets_at } => {
+                    let title = format!("{} used up", window.display_label());
+                    let sub = if resets_at > 0 { format!("back at {}", fmt_hhmm(resets_at, off)) } else { "limit reached".into() };
+                    self.st.notify_ai(Icon::Sparkles, palette::RED, title, sub, 9.0, window, resets_at);
+                }
+                Alert::Reset { window } => {
+                    let title = format!("{} limit reset ✓", window.display_label());
+                    self.st.notify_ai(Icon::CheckCircle, palette::GREEN, title, "Ready to use again", 6.0, window, 0);
+                }
+                Alert::ResetSoon { window, in_secs } => {
+                    let title = format!("{} resets in {}", window.display_label(), fmt_duration(in_secs));
+                    let resets_at = self.st.unix + in_secs;
+                    self.st.notify_ai(Icon::Sparkles, palette::YELLOW, title, "Almost back", 6.0, window, resets_at);
+                }
+            }
+            if self.st.settings.ai_usage.chime && !chimed {
+                chimed = true;
+                services::sound::play(crate::commands::Sound::Chime);
+            }
+        }
+    }
+
+    fn schedule_ai_usage(&mut self) {
+        if self.selftest.is_some() || self.locked || self.display_off || !self.st.settings.ai_usage.enabled {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_AI_USAGE); }
+            return;
+        }
+        let next = self.st.store.ai_usage.next_wake(&self.st.settings.ai_usage, self.st.unix);
+        unsafe {
+            match next {
+                Some(ts) => {
+                    let secs = (ts - self.st.unix).max(1);
+                    SetTimer(self.hwnd, TIMER_AI_USAGE, secs.saturating_mul(1000).clamp(1000, 0x7FFF_FFFF) as u32, None);
+                }
+                None => {
+                    let _ = KillTimer(self.hwnd, TIMER_AI_USAGE);
+                }
+            }
+        }
     }
 
     fn set_noactivate(&self, on: bool) {
@@ -2625,7 +2918,7 @@ impl App {
             _ => false,
         };
         if liftable && self.hovering && !self.expanded {
-            if pill::on(self.st.settings.theme) {
+            if pill::on(self.st.settings.style) {
                 // Floating, it swells evenly about its middle and stays a capsule.
                 pill::motion::hover_lift(g)
             } else {
@@ -2645,13 +2938,16 @@ impl App {
     }
 
     fn tick(&mut self) {
-        if self.eyes.tick(self.st.now,&mut self.st.settings.eyes,self.locked||self.display_off,self.st.power.saver,self.monitor.rect,self.gfx.scale(),self.services.as_ref()){
+        let eyes_ui_open = self.settings_window.as_ref().is_some_and(|w| w.eyes_open());
+        if self.eyes.tick(self.st.now, &mut self.st.settings.eyes, self.locked || self.display_off, self.st.power.saver, eyes_ui_open, self.monitor.rect, self.gfx.scale(), self.services.as_ref()) {
             self.save_settings();
         }
-        let status=self.eyes.status(&self.st.settings.eyes);
-        if self.st.eye_status!=status {
-            self.st.eye_status=status;
-            if let Some(w)=self.settings_window.as_ref().filter(|w|w.eyes_open()){w.invalidate();}
+        let status = self.eyes.status(&self.st.settings.eyes);
+        if self.st.eye_status != status {
+            self.st.eye_status = status;
+            if eyes_ui_open {
+                if let Some(w) = self.settings_window.as_ref() { w.invalidate(); }
+            }
         }
         let now = self.st.now;
         if let Some(h) = &self.st.hud {
@@ -2687,6 +2983,7 @@ impl App {
     fn frame(&mut self, deferred: &mut Vec<Deferred>, tick: Option<FrameTick>) {
         if self.locked || self.display_off || self.st.power.saver || self.fullscreen_hidden || self.widgets_open || (!self.st.settings.focus_spotlight && !self.focus_light_preview) { self.focus_light = None; }
         self.sync_system_views();
+        self.sync_visualizer();
         self.input.begin_frame();
 
         if self.lyrics_window.is_some() && (self.locked || self.display_off) {
@@ -2800,8 +3097,9 @@ impl App {
         };
         let visibility = self.aside_visibility * self.aside_visibility * (3.0 - 2.0 * self.aside_visibility);
         self.sync_system_views();
-        // The Pill theme floats the island below the top edge.
-        self.island.set_floating(pill::on(self.st.settings.theme).then_some(pill::TOP_GAP));
+        self.sync_visualizer();
+        // The Pill style floats the island below the top edge.
+        self.island.set_floating(pill::on(self.st.settings.style).then_some(pill::TOP_GAP));
         self.island.step(dt, now);
         self.sync_room();
         self.ensure_room();
@@ -2857,7 +3155,28 @@ impl App {
         let draw_from = clock::mono();
         let mut drawn_at = draw_from;
         self.sync_script_capture(self.st.page == PageKind::Script && (self.expanded || !self.island.settled()));
-        self.gfx.set_look(lumo_core::look::of(self.st.settings.theme));
+        self.gfx.set_look(lumo_core::look::of(self.st.settings.style, self.effective_light(), self.st.settings.effect));
+        let shape = if hidden_idle {
+            crate::backdrop::IslandShape::Hidden
+        } else if floating {
+            crate::backdrop::IslandShape::Pill { body, radius: geom.r }
+        } else {
+            crate::backdrop::IslandShape::Notch { body, radius: geom.r, shoulder: SHOULDER }
+        };
+        let backdrop = self.gfx.sync_backdrop(self.st.settings.effect, shape, visibility, self.transparency_ok);
+        let fallback_reason = backdrop.fallback_reason();
+        if self.st.material_fallback != fallback_reason {
+            self.st.material_fallback = fallback_reason;
+            if let Some(w) = self.settings_window.as_ref() {
+                w.invalidate();
+            }
+        }
+        if self.st.settings.effect == Effect::Mica && !backdrop.is_native() && self.mica_fallback_tint.is_none() {
+            self.mica_fallback_tint = Some(crate::backdrop::sample_wallpaper_tint(self.effective_light()));
+        }
+        let native_backdrop = backdrop.is_native();
+        let mica_fallback = self.mica_fallback_tint;
+        let effect = self.st.settings.effect;
         let (repaint, anim, focus, ui_live) = match self.gfx.begin(dirty) {
             Ok(mut canvas) => {
                 if self.expanded && !canvas.on_gpu() {
@@ -2870,16 +3189,17 @@ impl App {
                     // band at the top edge) takes the mouse too.
                     canvas.fill_rect(r, Color::black(1.0 / 255.0));
                 }
-                let island_color = if hidden_idle { Color::black(1.0 / 255.0) } else { palette::ISLAND.mul_alpha(visibility.max(1.0 / 255.0)) };
-                let border = if hidden_idle { None } else { Some(canvas.look().border.mul_alpha(visibility)) };
-                if floating {
-                    // Hidden floats nothing: its band takes the mouse.
-                    if !hidden_idle {
-                        pill::shape::draw_body(&mut canvas, body, geom.r, island_color, border);
-                    }
-                } else {
-                    canvas.notch(body, geom.r, SHOULDER, island_color, border);
-                }
+                canvas.draw_island_surface(
+                    floating,
+                    body,
+                    geom.r,
+                    SHOULDER,
+                    effect,
+                    visibility,
+                    hidden_idle,
+                    native_backdrop,
+                    mica_fallback,
+                );
 
 
                 // Content scales about the top centre, where the island hangs
@@ -3134,7 +3454,7 @@ impl App {
         // locked or the display is off, so they rest then (the lock and
         // display events ask for a frame, which picks them up again).
         let singing = self.mode == Mode::Activity(activities::Activity::Media);
-        let watched = visible && !((pill::on(self.st.settings.theme) || singing) && (self.locked || self.display_off));
+        let watched = visible && !((pill::on(self.st.settings.style) || singing) && (self.locked || self.display_off));
         if let Some(t) = activities::next_wake(&self.mode, &self.st).filter(|_| watched) {
             consider(t);
         }
@@ -3257,6 +3577,12 @@ impl App {
     fn run_inline_action(&mut self, a: InlineAction) {
         self.refresh_time();
         if a == InlineAction::Hide {
+            // If this is an AI usage notice, hide the window for its current reset cycle.
+            if let Some((wid, resets_at)) = self.st.notice.as_ref().and_then(|n| n.ai_window.clone()) {
+                self.st.store.ai_usage.alerts.hide_for_cycle(&wid, resets_at);
+                unsafe { SetTimer(self.hwnd, TIMER_SAVE, 800, None); }
+                self.schedule_ai_usage();
+            }
             // Gone at once, the way a notice leaves when its time is up.
             if let Some(n) = self.st.notice.as_mut() {
                 n.until = self.st.now;
@@ -3372,10 +3698,7 @@ impl App {
             if self.selftest.is_none() { crate::autostart::report(self.sink.clone(), None); }
         }
         if let Some(window) = self.settings_window.as_mut() { window.show(); }
-        if self.settings_in_front() {
-            self.raises_left = 0;
-            unsafe { let _ = KillTimer(self.hwnd, TIMER_RAISE); }
-        }
+        self.raise_topmost();
     }
 
     pub fn handle_settings(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -3423,6 +3746,11 @@ impl App {
                 crate::autostart::report(self.sink.clone(), None);
             }
             self.set_sysmon(p == PageKind::System && self.expanded);
+            if p == PageKind::Usage && self.expanded {
+                if let Some(svc) = self.ai_usage_svc.as_ref() {
+                    svc.refresh(None, services::aiusage::provider::LiveReason::PageOpened);
+                }
+            }
             if self.text_focus {
                 self.blur_text();
             }
@@ -3533,6 +3861,81 @@ impl App {
                     crate::autostart::report(self.sink.clone(), Some(on));
                 }
                 Command::Phone(c) => self.phone_cmd(c),
+                Command::AiUsageRefresh { provider } => {
+                    if let Some(svc) = self.ai_usage_svc.as_ref() {
+                        svc.refresh(provider, services::aiusage::provider::LiveReason::ManualRefresh);
+                    }
+                }
+                Command::AiUsageHide { window } => {
+                    let resets_at = self.st.store.ai_usage.snapshot(window.provider)
+                        .and_then(|s| s.windows.iter().find(|w| w.id() == window))
+                        .map(|w| w.resets_at)
+                        .unwrap_or(0);
+                    self.st.store.ai_usage.alerts.hide_for_cycle(&window, resets_at);
+                    unsafe { SetTimer(self.hwnd, TIMER_SAVE, 800, None); }
+                    self.schedule_ai_usage();
+                }
+                Command::AiUsageSnooze { until } => {
+                    self.st.settings.ai_usage.snooze_until = until;
+                    self.save_settings();
+                    self.schedule_ai_usage();
+                    self.request_frame();
+                }
+                Command::AiUsageOpenFolder(provider) => {
+                    if let Some(dir) = services::aiusage::provider_folder(provider) {
+                        let _ = services::aiusage::ensure_snapshot_dir();
+                        shell::open(&dir.to_string_lossy());
+                    }
+                }
+                Command::AiUsageSetProvider { provider, enabled } => {
+                    let mut ps = self.st.settings.ai_usage.provider(provider);
+                    ps.enabled = enabled;
+                    self.st.settings.ai_usage.set_provider(provider, ps);
+                    self.save_settings();
+                    self.request_frame();
+                }
+                Command::AiUsageSettings => {
+                    self.st.ai_usage_detected = services::aiusage::detect_presence();
+                    self.open_settings();
+                    if let Some(w) = self.settings_window.as_mut() {
+                        w.show_section("ai_usage");
+                    }
+                }
+                Command::AiUsagePaste(fallback) => {
+                    let clip = services::clipboard::read_text(self.hwnd).unwrap_or_default();
+                    if let Some(snap) = lumo_core::aiusage::parse_pasted_usage(&clip, fallback, self.st.unix) {
+                        let name = snap.provider.display_name();
+                        self.ingest_ai_snapshot(snap);
+                        if self.st.notice.is_none() {
+                            self.st.notify(Icon::Sparkles, palette::GREEN, format!("{name} usage updated"), "Limits synced from /usage", 3.5, Some(NoticeAction::OpenPage(PageKind::Usage)));
+                        }
+                    } else {
+                        self.st.notify(Icon::Sparkles, palette::ORANGE, "No /usage data found", "Copy /usage output from Codex, Claude Code, or Antigravity", 5.0, None);
+                    }
+                    self.request_frame();
+                }
+                Command::TestAiUsageNotice => {
+                    let wid = lumo_core::aiusage::WindowId::new(
+                        lumo_core::aiusage::Provider::ClaudeCode,
+                        None,
+                        lumo_core::aiusage::WindowKind::FiveHour,
+                    );
+                    let resets = self.st.unix + 2 * 3600;
+                    let off = self.local_utc_offset_secs();
+                    self.st.notify_ai(
+                        Icon::Sparkles,
+                        palette::ORANGE,
+                        "Claude · 5-hour at 90%",
+                        format!("resets {}", lumo_core::aiusage::fmt_hhmm(resets, off)),
+                        8.0,
+                        wid,
+                        resets,
+                    );
+                    if self.st.settings.ai_usage.chime {
+                        services::sound::play(crate::commands::Sound::Chime);
+                    }
+                    self.request_frame();
+                }
             }
         }
         self.sync_phone_offer();
@@ -3851,10 +4254,6 @@ impl App {
     }
 }
 
-fn theme_accent(_theme: Theme) -> Color {
-    services::system_accent().unwrap_or(palette::BLUE)
-}
-
 /// The island's current content: a page (expanded) or the collapsed activity.
 /// Returns (repaint, anim, focus, live) as requested by the drawing code.
 #[allow(clippy::too_many_arguments)]
@@ -4008,8 +4407,8 @@ mod tests {
         app.st.notice = None;
         let mut deferred = vec![];
         let url = "HTTP://192.168.1.20:53530/EXAMPLESESSION/";
-        for theme in [Theme::Classic, Theme::Pill] {
-            app.st.settings.theme = theme;
+        for theme in [Style::Classic, Style::Pill] {
+            app.st.settings.style = theme;
             app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));
             for scene in ["ip", "ask", "receiving", "complete", "error"] {
                 clock::hold(Some(200.0)); app.st.now = 200.0;
@@ -4058,10 +4457,10 @@ mod tests {
         let mut app = App::new(hwnd, helper, sink, rx, Settings::default(), Store::default(), Some("unused".into()), false, false).unwrap();
         app.settings_writable = false;
         let mut deferred = vec![];
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let now = 3000.0 + index as f64 * 300.0;
             clock::hold(Some(now));
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.st.settings.open_on_hover = false;
             app.st.foreground_app = None;
             app.st.pinned = false;
@@ -4133,9 +4532,9 @@ mod tests {
         let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();
         app.settings_writable=false; app.layout_surface();
         let mut deferred=Vec::new();
-        for (index,theme) in [Theme::Classic,Theme::Pill].into_iter().enumerate() {
+        for (index,theme) in [Style::Classic,Style::Pill].into_iter().enumerate() {
             let base=300.0+index as f64*10.0; clock::hold(Some(base));
-            app.st.settings.theme=theme; app.st.settings.open_on_hover=true;
+            app.st.settings.style=theme; app.st.settings.open_on_hover=true;
             app.st.settings.hide_over_maximized=true; app.st.settings.step_aside=false;
             app.st.settings.idle_style=IdleStyle::Clock; app.st.notice=None; app.st.hud=None;
             app.expanded=false; app.hovering=false;
@@ -4171,8 +4570,8 @@ mod tests {
         unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
         window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
         let fixture=crate::lyrics_window::sample_state();let song=fixture.media.unwrap();let lyrics=fixture.lyrics;
-        for(index,theme)in[Theme::Classic,Theme::Pill].into_iter().enumerate(){for width in[480.0,620.0]{
-            clock::hold(Some(100.0+index as f64*10.0));app.st.settings.theme=theme;app.st.settings.expanded_width=width;app.st.settings.hide_over_maximized=false;app.st.media=Some(song.clone());app.st.lyrics=lyrics.clone();app.st.power.saver=true;app.st.foreground_app=Some(crate::state::ForegroundApp{executable:"code.exe".into(),name:"Code".into(),maximized_here:true});app.st.settings.keep_app_visible("code.exe".into(),true);app.st.page=PageKind::Media;app.expanded=true;app.mode=Mode::Expanded(PageKind::Media);app.st.notice=None;app.st.hud=None;app.input.mouse=None;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
+        for(index,theme)in[Style::Classic,Style::Pill].into_iter().enumerate(){for width in[480.0,620.0]{
+            clock::hold(Some(100.0+index as f64*10.0));app.st.settings.style=theme;app.st.settings.expanded_width=width;app.st.settings.hide_over_maximized=false;app.st.media=Some(song.clone());app.st.lyrics=lyrics.clone();app.st.power.saver=true;app.st.foreground_app=Some(crate::state::ForegroundApp{executable:"code.exe".into(),name:"Code".into(),maximized_here:true});app.st.settings.keep_app_visible("code.exe".into(),true);app.st.page=PageKind::Media;app.expanded=true;app.mode=Mode::Expanded(PageKind::Media);app.st.notice=None;app.st.hud=None;app.input.mouse=None;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
             let find=|app:&App,id:&str|app.hits.iter().find(|h|h.id==wid(id)).unwrap().rect;
             let pin=find(&app,"pin");let mini=find(&app,"media.lyrics-popup");let visible=find(&app,"header.keep-visible");
             for status in[crate::state::LyricsStatus::Idle,crate::state::LyricsStatus::Loading,crate::state::LyricsStatus::NotFound,crate::state::LyricsStatus::Instrumental,crate::state::LyricsStatus::Found]{app.st.lyrics.status=status;app.frame(&mut deferred,None);assert_eq!(find(&app,"pin"),pin);assert_eq!(find(&app,"header.keep-visible"),visible);if app.st.lyrics.status==crate::state::LyricsStatus::Found{assert_eq!(find(&app,"media.lyrics-popup"),mini);}}
@@ -4189,8 +4588,8 @@ mod tests {
         unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
         window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
         let sample=crate::lyrics_window::sample_state();app.st.media=sample.media;app.st.lyrics=sample.lyrics;app.st.page=PageKind::Media;app.expanded=true;app.mode=Mode::Expanded(PageKind::Media);app.st.notice=None;app.st.hud=None;app.st.power.saver=true;
-        for theme in [Theme::Classic,Theme::Pill]{for scale in [1.0,1.25,1.5,2.0]{for width in [480.0,620.0]{for lyrics in [false,true]{
-            app.st.settings.theme=theme;app.gfx.set_dpi(scale*96.0);app.st.settings.expanded_width=width;app.st.settings.lyrics=true;app.st.settings.music_lyrics=lyrics;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
+        for theme in [Style::Classic,Style::Pill]{for scale in [1.0,1.25,1.5,2.0]{for width in [480.0,620.0]{for lyrics in [false,true]{
+            app.st.settings.style=theme;app.gfx.set_dpi(scale*96.0);app.st.settings.expanded_width=width;app.st.settings.lyrics=true;app.st.settings.music_lyrics=lyrics;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
             let body=app.island.body_rect_at(app.cx);let area=pages::content_area(body);
             for id in ["media_prev","media_play","media_next","media_seek","media.lrc-toggle"]{let r=app.hits.iter().find(|h|h.id==wid(id)).unwrap().rect;assert!(r.x>=area.x-1.0&&r.y>=area.y-1.0&&r.right()<=area.right()+1.0&&r.bottom()<=area.bottom()+1.0,"{id} exceeds {theme:?} at {width}/{scale}");}
             let bar=app.hits.iter().find(|h|h.id==wid("media_seek")).unwrap().rect;
@@ -4201,7 +4600,7 @@ mod tests {
             if let Some(col)=crate::pill::music::lyrics_rect(&app.st,area){for row in rows{assert!(row.rect.x>=col.x&&row.rect.right()<=col.right()+1.0);}}
             for id in ["media_prev","media_play","media_next"]{let r=app.hits.iter().find(|h|h.id==wid(id)).unwrap().rect;assert!(r.x>=player.x&&r.right()<=player.right(),"transport must stay inside its column");}
             if scale==1.25&&width==620.0&&lyrics{if let Some(dir)=std::env::var_os("LUMO_LYRICS_QA"){let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(dir).join(format!("music-inline-{theme:?}.png")),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}}
-            if theme==Theme::Pill&&scale==1.25&&width==620.0&&!lyrics{if let Some(dir)=std::env::var_os("LUMO_LYRICS_QA"){let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(dir).join("music-player-wide.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}}
+            if theme==Style::Pill&&scale==1.25&&width==620.0&&!lyrics{if let Some(dir)=std::env::var_os("LUMO_LYRICS_QA"){let(w,h,p,_)=app.selftest_capture();crate::png::save_rgba(std::path::PathBuf::from(dir).join("music-player-wide.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}}
         }}}}
         app.clock.set_active(false);app.gfx.set_shown(false);unsafe{DestroyWindow(hwnd).unwrap();DestroyWindow(helper).unwrap();}
     }
@@ -4210,8 +4609,8 @@ mod tests {
         unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
         window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
         let sample=crate::lyrics_window::sample_state();app.st.media=sample.media;app.st.lyrics=sample.lyrics;app.st.page=PageKind::Media;app.expanded=true;app.mode=Mode::Expanded(PageKind::Media);app.st.notice=None;app.st.hud=None;app.st.power.saver=true;clock::hold(Some(100.0));
-        for theme in [Theme::Classic,Theme::Pill] {
-            app.st.settings.theme=theme;app.st.page=PageKind::Media;app.st.settings.music_scroll_tracks=true;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);app.music_wheel=Default::default();app.wheel_pager=Default::default();app.input.wheel=0.0;
+        for theme in [Style::Classic,Style::Pill] {
+            app.st.settings.style=theme;app.st.page=PageKind::Media;app.st.settings.music_scroll_tracks=true;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);app.music_wheel=Default::default();app.wheel_pager=Default::default();app.input.wheel=0.0;
             let body=app.island.body_rect_at(app.cx);let area=pages::content_area(body);let player=crate::pill::music::player_rect(&app.st,area);let lyrics=crate::pill::music::lyrics_rect(&app.st,area).unwrap();
             let send=|app:&mut App,delta:i16,p:Point,now:f64,deferred:&mut Vec<Deferred>|{clock::hold(Some(now));app.st.cmds.clear();let scale=app.gfx.scale();let x=app.surface.x+(p.x*scale).round()as i32;let y=app.surface.y+(p.y*scale).round()as i32;let packet=LPARAM((((y as u16 as usize)<<16)|(x as u16 as usize))as isize);app.handle_island(WM_MOUSEWHEEL,WPARAM((delta as u16 as usize)<<16),packet,deferred);};
             for(delta,now,expected)in[(120,100.0,Some(crate::commands::MediaCmd::Prev)),(120,100.03,None),(-120,100.04,Some(crate::commands::MediaCmd::Next)),(-20,100.5,None),(-40,100.51,Some(crate::commands::MediaCmd::Next))]{
@@ -4242,13 +4641,13 @@ mod tests {
         app.settings_writable = false;
         app.layout_surface();
         let mut deferred = Vec::new();
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let base = 200.0+index as f64*10.0;
             clock::hold(Some(base));
             let fixture = crate::lyrics_window::sample_state();
             app.st.media = fixture.media; app.st.lyrics = fixture.lyrics;
             app.st.media_pending_seek = None;
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.st.settings.hide_over_maximized = false;
             app.st.foreground_app = Some(crate::state::ForegroundApp { executable: "code.exe".into(), name: "Visual Studio Code".into(), maximized_here: true });
             app.expanded = false; app.st.notice = None; app.st.hud = None;
@@ -4397,10 +4796,10 @@ mod tests {
         app.st.hud = None;
         app.layout_surface();
         let mut deferred = Vec::new();
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let base = 200.0 + index as f64 * 10.0;
             clock::hold(Some(base));
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.st.foreground_app = None;
             app.st.aside = false;
             app.expanded = false;
@@ -4435,7 +4834,7 @@ mod tests {
             assert!(app.island.settled());
             let (_, _, pixels, _) = app.selftest_capture();
             assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] <= 1), "{theme:?}: no visible strip may remain after hiding");
-            if theme == Theme::Pill { assert!(app.island.body_rect_at(app.cx).y.abs() < 0.1); }
+            if theme == Style::Pill { assert!(app.island.body_rect_at(app.cx).y.abs() < 0.1); }
             app.st.foreground_app.as_mut().unwrap().maximized_here = false;
             for frame in 1..=60 {
                 clock::hold(Some(base + 1.0 + frame as f64 / 60.0));
@@ -4508,10 +4907,10 @@ mod tests {
         app.settings_writable = false;
         app.layout_surface();
         let mut deferred = Vec::new();
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let now = 100.0 + index as f64 * 10.0;
             clock::hold(Some(now));
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.st.settings.open_on_hover = false;
             app.st.settings.hide_over_maximized = false;
             app.expanded = false;
@@ -4603,10 +5002,10 @@ mod tests {
         app.st.settings.lyrics = true;
         app.layout_surface();
         let mut deferred = Vec::new();
-        for (index, (theme, playing)) in [(Theme::Classic, false), (Theme::Pill, false), (Theme::Classic, true), (Theme::Pill, true)].into_iter().enumerate() {
+        for (index, (theme, playing)) in [(Style::Classic, false), (Style::Pill, false), (Style::Classic, true), (Style::Pill, true)].into_iter().enumerate() {
             let base = 100.0 + index as f64 * 10.0;
             clock::hold(Some(base));
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.st.media_pending_seek = None;
             app.st.media = Some(MediaSession { app_id: "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic".into(), app_name: "Media Player".into(),
                 music_source: Some(lumo_core::nowplaying::MusicSource::Local), title: "Seek fixture".into(), artist: "Artist".into(), album: "Album".into(),
@@ -4680,9 +5079,9 @@ mod tests {
         app.st.page = PageKind::Media;
         app.st.settings.lyrics = false;
         app.layout_surface();
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let base = 20.0 + index as f64 * 2.0;
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             pages::media::put_anim(Box::default());
             app.st.media = Some(MediaSession { app_id: "MusicBee.exe".into(), app_name: "MusicBee".into(),
                 music_source: Some(lumo_core::nowplaying::MusicSource::Local),
@@ -4747,10 +5146,10 @@ mod tests {
         app.st.settings.hide_over_maximized = true;
         clock::hold(Some(10.0));
         let mut deferred = Vec::new();
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let base = 10.0 + index as f64 * 10.0;
             clock::hold(Some(base));
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.frame(&mut deferred, None);
             assert!(app.hits.iter().any(|hit| hit.id == wid("header.keep-visible")));
             app.input.mouse = Some(app.hits.iter().find(|hit| hit.id == wid("header.keep-visible")).unwrap().rect.center());
@@ -4813,8 +5212,8 @@ mod tests {
         app.island.snap(app.geom_for(&app.mode));
         clock::hold(Some(10.0));
         let mut deferred = Vec::new();
-        for theme in [Theme::Classic, Theme::Pill] {
-            app.st.settings.theme = theme;
+        for theme in [Style::Classic, Style::Pill] {
+            app.st.settings.style = theme;
             for (id, name, audio, expected) in [
                 ("Spotify.exe", "Spotify", None, true),
                 ("Deezer.exe", "Deezer", None, true),
@@ -4849,8 +5248,8 @@ mod tests {
     fn section_tabs_restore_icons_and_active_name_with_wheel_navigation(){
         unsafe extern "system" fn test_proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{DefWindowProcW(hwnd,msg,wp,lp)}
         window::register_classes(test_proc,test_proc).unwrap();let hwnd=window::create_island_window().unwrap();let helper=window::create_helper_window().unwrap();let(tx,rx)=mpsc::channel();let sink=EventSink::new(tx,SendHwnd::new(hwnd));let mut app=App::new(hwnd,helper,sink,rx,Settings::default(),Store::default(),Some("unused".into()),false,false).unwrap();app.settings_writable=false;let mut deferred=vec![];
-        for(i,theme)in[Theme::Classic,Theme::Pill].into_iter().enumerate(){
-            let now=100.0+i as f64*10.0;clock::hold(Some(now));app.st.settings.theme=theme;app.st.page=PageKind::Media;app.expanded=true;app.mode=Mode::Expanded(PageKind::Media);app.page_anim=None;app.st.notice=None;app.st.hud=None;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
+        for(i,theme)in[Style::Classic,Style::Pill].into_iter().enumerate(){
+            let now=100.0+i as f64*10.0;clock::hold(Some(now));app.st.settings.style=theme;app.st.page=PageKind::Media;app.expanded=true;app.mode=Mode::Expanded(PageKind::Media);app.page_anim=None;app.st.notice=None;app.st.hud=None;app.island.set_floating(pill::on(theme).then_some(pill::TOP_GAP));app.layout_surface();app.island.snap(app.geom_for(&app.mode));app.frame(&mut deferred,None);
             let body=app.island.body_rect_at(app.cx);let rail=pages::header_rect(body);let area=pages::content_area(body);
             assert!(rail.bottom()<area.y);assert!(!app.hits.iter().any(|h|h.id==wid("header.gear")));
             assert!(app.hits.iter().find(|h|h.id==crate::ui::wid_n("tab",0)).unwrap().rect.w>60.0,"Music includes its name");
@@ -4884,9 +5283,9 @@ mod tests {
         app.island.snap(app.geom_for(&app.mode));
         let mut deferred = Vec::new();
         let wheel = |delta: i16| WPARAM(usize::from(delta as u16) << 16);
-        for (index, theme) in [Theme::Classic, Theme::Pill].into_iter().enumerate() {
+        for (index, theme) in [Style::Classic, Style::Pill].into_iter().enumerate() {
             let start = 10.0 + index as f64 * 10.0;
-            app.st.settings.theme = theme;
+            app.st.settings.style = theme;
             app.mode = Mode::Expanded(PageKind::Media);
             app.st.page = PageKind::Media;
             app.wheel_pager = Default::default();
@@ -5118,6 +5517,80 @@ mod tests {
                 i.set_floating(None);
                 assert_eq!(surface_size(&i, 620.0, 400.0, s, mon_w), classic, "back to Classic at {s} on {mon_w}");
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop; verifies all style, theme and material combinations"]
+    fn all_styles_and_themes_switch_live_and_park_idle() {
+        unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        let _ = window::register_classes(proc, proc);
+        let hwnd = window::create_island_window().unwrap();
+        let helper = window::create_helper_window().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sink = EventSink::new(tx, SendHwnd::new(hwnd));
+        let mut app = App::new(
+            hwnd,
+            helper,
+            sink,
+            rx,
+            Settings::default(),
+            Store::default(),
+            Some("unused".into()),
+            false,
+            false,
+        )
+        .unwrap();
+        app.settings_writable = false;
+        app.st.settings.hide_over_maximized = false;
+        app.st.power.saver = true;
+        clock::hold(Some(100.0));
+        let mut deferred = Vec::new();
+        for style in [Style::Classic, Style::Pill] {
+            for theme in [Theme::Dark, Theme::Light] {
+                for effect in Effect::ALL {
+                    let before = app.st.settings.clone();
+                    app.st.settings.style = style;
+                    app.st.settings.theme = theme;
+                    app.st.settings.effect = effect;
+                    app.settings_changed(&before);
+                    app.expanded = false;
+                    app.mode = Mode::Idle;
+                    app.layout_surface();
+                    app.island.set_floating(pill::on(style).then_some(pill::TOP_GAP));
+                    app.island.snap(app.geom_for(&app.mode));
+                    app.frame(&mut deferred, None);
+                    // Renderer creation needs one settling frame before the clock parks.
+                    if app.clock.pacing().0 {
+                        app.frame(&mut deferred, None);
+                    }
+                    println!(
+                        "combo {style:?}/{theme:?}/{effect:?}: renderer={:?} fallback={:?} clock={:?}",
+                        app.gfx.renderer(),
+                        app.st.material_fallback,
+                        app.clock.pacing()
+                    );
+                    assert!(!app.clock.pacing().0, "{style:?}/{theme:?}/{effect:?} must park frame clock at rest");
+
+                    // Expanded + mid-morph transition must also render cleanly with no artifacts/panics.
+                    app.expanded = true;
+                    app.mode = Mode::Expanded(PageKind::Media);
+                    app.island.set_target(app.geom_for(&app.mode), app.st.now, true);
+                    app.island.step(0.016, app.st.now + 0.016);
+                    app.frame(&mut deferred, None);
+                    app.island.snap(app.geom_for(&app.mode));
+                    app.frame(&mut deferred, None);
+                }
+            }
+        }
+        app.clock.set_active(false);
+        app.gfx.set_shown(false);
+        clock::hold(None);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(helper);
         }
     }
 }

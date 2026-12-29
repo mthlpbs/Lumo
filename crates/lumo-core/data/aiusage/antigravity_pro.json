@@ -1,0 +1,47 @@
+{
+  "userStatus": {
+    "planStatus": {
+      "planInfo": {
+        "planName": "Google AI Pro"
+      },
+      "availablePromptCredits": 420,
+      "availableFlowCredits": 850
+    },
+    "cascadeModelConfigData": {
+      "clientModelConfigs": [
+        {
+          "label": "Gemini 3.1 Pro",
+          "modelOrAlias": { "model": "gemini-3.1-pro" },
+          "quotaInfo": {
+            "remainingFraction": 0.6,
+            "resetTime": "2026-12-29T15:00:00Z"
+          }
+        },
+        {
+          "label": "Gemini 3 Flash",
+          "modelOrAlias": { "model": "gemini-3-flash" },
+          "quotaInfo": {
+            "remainingFraction": 0.6,
+            "resetTime": "2027-01-04T10:00:00Z"
+          }
+        },
+        {
+          "label": "Claude Sonnet",
+          "modelOrAlias": { "model": "claude-sonnet" },
+          "quotaInfo": {
+            "remainingFraction": 0.25,
+            "resetTime": "2026-12-29T14:30:00Z"
+          }
+        },
+        {
+          "label": "Claude Opus",
+          "modelOrAlias": { "model": "claude-opus" },
+          "quotaInfo": {
+            "remainingFraction": 0.5,
+            "resetTime": "2027-01-04T10:00:00Z"
+          }
+        }
+      ]
+    }
+  }
+}

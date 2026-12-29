@@ -29,7 +29,8 @@ variables. Changing those would break upgrades and settings, so they stay.
  audio (volume)     ─┼──► mpsc + PostMessage ───► │      ├─ activities  collapsed pill content
  bluetooth          ─┤     (WM_APP_EVENT)         │      └─ island       spring-animated outline
  imaging (thumbs)   ─┤                            │
- phone drop (LAN)   ─┘ on demand, while the Shelf's phone panel is open
+ phone drop (LAN)   ─┤ on demand, while the Shelf's phone panel is open
+ aiusage (watcher)  ─┘ WaitForMultipleObjects, only while AI usage + >=1 provider are on
  frame clock thread ── WM_APP_FRAME (display vblank, only while animating)
 ```
 
@@ -152,7 +153,8 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect);  // draw + handle input
 | `pill/*.rs` | the Pill theme (`Theme::Pill`, `look::PILL` with `Shape::Pill`): the island floats `pill::TOP_GAP` below the top edge (`Island::set_floating`); `shape` draws the floating outline, shadow and hit area, `motion` its springs, and one module per surface (`idle`, `status`, `media`, `lyric`, `live`, `hud`, `notice`, `expanded`, `music`) behind hooks in `activities.rs` and `pages` that fall back to Classic's drawing |
 | `gfx.rs`, `icons.rs`, `ui.rs`, `island.rs`, `window.rs` | rendering/UI foundation |
 | `state.rs`, `events.rs`, `commands.rs` | shared contracts |
-| `pages/*.rs` | expanded pages |
+| `pages/*.rs` | expanded pages (including `pages/aiusage.rs` for the opt-in AI usage add-on) |
+| `services/aiusage/*.rs` | event-driven AI usage watcher (`UsageProvider` trait, shared bounded `JsonlTailer`, Codex rollout reader, Claude local activity/snapshot reader, Antigravity folder-change/snapshot reader); single `WaitForMultipleObjects` thread on `FindFirstChangeNotificationW` + reconfigure/stop events, zero polling, rests while locked/display-off/battery-saver; persisted in `data.json` under `ai_usage` |
 | `services/*.rs` | media (Apple Music's own progress slider and back button through UI Automation in `applemusic_ui`: it declines both from Windows' media controls), lyrics/http, audio, bluetooth, fullscreen, clipboard, imaging, power, sound, sysstats, phonedrop (started and stopped by the Shelf's phone panel), sysmon (the System page's readings: each second while the page is open or a game's readout shows, a light reading a second for the kept minute while it's closed; all of it rests while nobody is at the PC, the kept minute also on battery saver; while the page is open on a desktop it also loads NVML for an NVIDIA card's watts and reads a power supply that reports over USB, both closed with the page), psu (that power supply: found among the HID devices by its USB ids, read with requests only, replies matched to them), addons (add-on files: downloaded from their GitHub pre-release when an add-on is switched on, checked against the size and SHA-256 in `lumo_core::addons`, deleted when it is switched off; asleep otherwise), frames (Show over games' frame count: a real-time event tracing session of the game's Present calls, only while the readout shows; the one-time OK that lets the app read it is `lumo.exe --allow-fps <SID>`, run elevated) |
 | `dragdrop.rs`, `shell.rs`, `tray.rs`, `autostart.rs` | OS integration |
 | `version.rs` | which build this is for the menu's About line: the version, and from `build.rs` release, test build (commit) or local build, and the day CI built it |

@@ -177,12 +177,12 @@ pub fn battery_glyph(c: &mut Canvas, r: Rect, percent: u8, charging: bool) {
 mod tests {
     use super::*;
     use crate::state::PowerState;
-    use lumo_core::settings::{Settings, Theme};
+    use lumo_core::settings::{Settings, Style};
     use lumo_core::store::Store;
 
     fn state(battery: bool, use_24h: bool) -> AppState {
         let mut st = AppState::new(Settings::default(), Store::default());
-        st.settings.theme = Theme::Pill;
+        st.settings.style = Style::Pill;
         st.settings.use_24h = use_24h;
         st.power = PowerState { has_battery: battery, percent: 99, charging: false, on_ac: !battery, saver: false };
         st

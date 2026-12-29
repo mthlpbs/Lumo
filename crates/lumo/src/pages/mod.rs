@@ -9,6 +9,7 @@
 //! [`crate::commands::Command`]s for side effects (media control, opening
 //! files, saving, …).
 
+pub mod aiusage;
 pub mod clipboard;
 pub mod focus;
 pub mod media;
@@ -52,6 +53,8 @@ pub enum PageKind {
     System,
     /// The teleprompter: a script read under the webcam.
     Script,
+    /// Optional AI usage tracker (Antigravity, Codex, Claude).
+    Usage,
     /// Optional features, with switches to show or hide their pages.
     Addons,
     /// Opened through Settings in the tray menu; never in the section rail.
@@ -59,7 +62,7 @@ pub enum PageKind {
 }
 
 impl PageKind {
-    pub const ALL: [PageKind; 9] = [
+    pub const ALL: [PageKind; 10] = [
         PageKind::Media,
         PageKind::Focus,
         PageKind::Shelf,
@@ -67,6 +70,7 @@ impl PageKind {
         PageKind::Clipboard,
         PageKind::System,
         PageKind::Script,
+        PageKind::Usage,
         PageKind::Addons,
         PageKind::Settings,
     ];
@@ -80,6 +84,7 @@ impl PageKind {
             PageKind::Clipboard => "clipboard",
             PageKind::System => "system",
             PageKind::Script => "script",
+            PageKind::Usage => "usage",
             PageKind::Addons => "addons",
             PageKind::Settings => "settings",
         }
@@ -99,6 +104,7 @@ impl PageKind {
             PageKind::Clipboard => "Clipboard",
             PageKind::System => "System",
             PageKind::Script => "Script",
+            PageKind::Usage => "AI Usage",
             PageKind::Addons => "Add-ons",
             PageKind::Settings => "Settings",
         }
@@ -113,6 +119,7 @@ impl PageKind {
             PageKind::Clipboard => Icon::Clipboard,
             PageKind::System => Icon::Gauge,
             PageKind::Script => Icon::Script,
+            PageKind::Usage => Icon::Sparkles,
             PageKind::Addons => Icon::Plus,
             PageKind::Settings => Icon::Gear,
         }
@@ -139,6 +146,7 @@ pub fn tabs(st: &AppState) -> Vec<PageKind> {
         .into_iter()
         .filter(|p| match p {
             PageKind::Script => st.script_on(),
+            PageKind::Usage => st.settings.addon_on("ai_usage"),
             PageKind::Clipboard => st.settings.clipboard_history,
             p => p.tabbed(),
         })
@@ -162,6 +170,7 @@ pub fn content_height(p: PageKind, st: &AppState) -> f32 {
         PageKind::Clipboard => clipboard::height(st),
         PageKind::System => system::height(st),
         PageKind::Script => script::height(st),
+        PageKind::Usage => aiusage::height(st),
         PageKind::Addons => addons::height(st),
         PageKind::Settings => settings::height(st),
     }
@@ -177,6 +186,7 @@ pub fn next_wake(page: PageKind, st: &AppState) -> Option<f64> {
         PageKind::Tasks => tasks::next_wake(st),
         PageKind::Shelf => shelf::next_wake(st),
         PageKind::Script => script::next_wake(st),
+        PageKind::Usage => aiusage::next_wake(st),
         _ => None,
     };
     wake
@@ -277,6 +287,7 @@ pub(crate) fn draw_page(ui: &mut Ui, st: &mut AppState, area: Rect, page: PageKi
         PageKind::Clipboard => clipboard::draw(ui, st, area),
         PageKind::System => system::draw(ui, st, area),
         PageKind::Script => script::draw(ui, st, area),
+        PageKind::Usage => aiusage::draw(ui, st, area),
         PageKind::Addons => addons::draw(ui, st, area),
         PageKind::Settings => settings::draw(ui, st, area),
     }

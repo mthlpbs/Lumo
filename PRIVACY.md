@@ -16,9 +16,19 @@ To stop lookups, right-click the island or the tray icon and turn off **Synced l
 
 **Local address and received files.** Phone Drop uses the PC's LAN IP in a temporary secret link. **Copy link** writes that link to the clipboard only when clicked. New accepted files save directly in Windows Downloads, or the folder chosen in **Settings > General > Phone Drop**. Folder changes apply to new sessions. Previously received files stay in place. Internet pairing has been removed, and saved legacy pair secrets are neither loaded nor used to connect.
 
+**Audio-reactive equalizer.** While music is playing and the equalizer is visible, Lumo uses Windows audio loopback to measure the sound playing through the output device. This can include other apps. Lumo processes the samples in memory to draw the bars. It does not save or upload audio. The effect starts enabled. Turn it off in **Settings › Music & lyrics**.
+
 **Focus completion lighting.** The optional spotlight draws a soft glow spreading from the island across the upper display when a focus session ends, or when you click **Preview** in Settings > Focus. Its window passes mouse input through and does not take keyboard focus. The effect captures no desktop contents, reads no input and sends no network requests. Its bitmap and window are released when the effect ends, is disabled, or Windows locks, turns off the display or enters battery saver. Automatic completion lighting is off by default.
 
-**Add-ons are built in.** Script reader and Clipboard history require no downloads. Switching either off stops that feature. Prayer times, Health, Money, and Japanese readings are not included.
+**Add-ons are built in.** Script reader, Clipboard history and AI usage require no downloads. Switching any of them off stops that feature. Prayer times, Health, Money, and Japanese readings are not included.
+
+## AI usage (opt-in add-on, off by default)
+
+Each provider has its own on/off switch and notification toggle. Turning a provider off immediately stops its watcher, drops its file table and hides its page section and notices. Saved snapshots and cycle history live in `%APPDATA%\Lumo\data.json` under `ai_usage`. Lumo **never** reads, stores or logs API keys, OAuth tokens, CSRF values or prompt contents.
+
+- **Codex (local files only).** Watches `%CODEX_HOME%` (else `%USERPROFILE%\.codex`) for `sessions\YYYY\MM\DD\rollout-*.jsonl` and `archived_sessions\`. Reads only `token_count` / `rate_limits` metadata. Skips `.jsonl.zst` archives. Never reads or touches `auth.json`. Nothing is sent over the network.
+- **Claude Code (local files only).** Watches `%CLAUDE_CONFIG_DIR%` (else `%USERPROFILE%\.claude`) under `projects\**\*.jsonl` for activity timestamps and assistant `message.usage` token counts. Optionally reads a local JSON snapshot placed at `%LOCALAPPDATA%\Lumo\ai-usage\claude.json` or pasted `/usage` text. Lumo never reads `.credentials.json` and sends no requests to Anthropic.
+- **Google Antigravity (local folder trigger + snapshot/paste).** Watches `%USERPROFILE%\.gemini\antigravity` (and `antigravity-cli` if present) as a change trigger only. Never opens `conversations\*.db`, never probes local language-server ports or CSRF tokens, and never touches OAuth tokens. Reads optional local JSON snapshots at `%LOCALAPPDATA%\Lumo\ai-usage\antigravity.json` or pasted `/usage` output. Nothing leaves your PC.
 
 **Updates, only when requested or enabled.** Settings > About can check Lumo's public GitHub releases without an account. The request sends your IP address and a User-Agent naming Lumo and its version to GitHub. With automatic updates or new-version notifications enabled, it checks twice a day, resting while locked, the display is off, or battery saver is on. Downloads come only from this repository's versioned installers and are checked against GitHub's size and SHA-256. Automatic updates install on the next launch; switching them off cancels that installation. Both switches are off by default. No settings, personal files, or usage history are sent.
 

@@ -147,6 +147,9 @@ pub struct Notice {
     pub until: f64,
     pub action: Option<NoticeAction>,
     pub inline: Option<InlineAction>,
+    /// When set, clicking `InlineAction::Hide` also hides this AI usage window
+    /// for the given `resets_at` cycle.
+    pub ai_window: Option<(lumo_core::aiusage::WindowId, i64)>,
 }
 
 /// What the app knows about new versions.
@@ -404,6 +407,14 @@ pub struct AppState {
     /// Lumo Recorder is installed, so the Script page shows Record.
     /// Asked each time the page comes on screen, never at rest.
     pub recorder: bool,
+    /// Human-readable reason when the selected material Theme fell back.
+    pub material_fallback: Option<String>,
+    /// Live 4-band audio spectrum (0..=1) while the visualizer service is active.
+    pub spectrum: [f32; 4],
+    /// Whether live WASAPI spectrum samples have arrived for the current session.
+    pub spectrum_live: bool,
+    /// Cached provider folder detection for Settings → AI usage (computed lazily).
+    pub ai_usage_detected: BTreeMap<String, bool>,
     /// Side effects requested during the frame.
     pub cmds: Vec<Command>,
 }
@@ -472,6 +483,10 @@ impl AppState {
             script_note: None,
             script_hidden: None,
             recorder: false,
+            material_fallback: None,
+            spectrum: [0.0; 4],
+            spectrum_live: false,
+            ai_usage_detected: BTreeMap::new(),
             cmds: Vec::new(),
         };
         // On ones start by checking their files (the worker reports back);
@@ -521,7 +536,22 @@ impl AppState {
 
     /// Show a notice pill for `secs` seconds.
     pub fn notify(&mut self, icon: Icon, color: Color, title: impl Into<String>, subtitle: impl Into<String>, secs: f64, action: Option<NoticeAction>) {
-        self.notice = Some(Notice { icon, color, title: title.into(), title_dim: String::new(), subtitle: subtitle.into(), until: self.now + secs, action, inline: None });
+        self.notice = Some(Notice { icon, color, title: title.into(), title_dim: String::new(), subtitle: subtitle.into(), until: self.now + secs, action, inline: None, ai_window: None });
+    }
+
+    /// Show an AI usage notice with a cycle-aware Hide action pill.
+    pub fn notify_ai(&mut self, icon: Icon, color: Color, title: impl Into<String>, subtitle: impl Into<String>, secs: f64, window: lumo_core::aiusage::WindowId, resets_at: i64) {
+        self.notice = Some(Notice {
+            icon,
+            color,
+            title: title.into(),
+            title_dim: String::new(),
+            subtitle: subtitle.into(),
+            until: self.now + secs,
+            action: Some(NoticeAction::OpenPage(PageKind::Usage)),
+            inline: Some(InlineAction::Hide),
+            ai_window: Some((window, resets_at)),
+        });
     }
 
     /// The Update sheet: Settings, with the sheet in place of its rows (the

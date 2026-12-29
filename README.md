@@ -42,6 +42,16 @@ Lumo sits quietly at the top of your screen and opens when you need it.
 
 ## Features
 
+### Eye breaks under the northern lights
+
+When it’s time to look away, a quiet night sky stretches across the top of your screen and fades into your desktop. A ring counts down the break. **Skip break** dismisses just this reminder. When the timer ends, select **Continue** to return to work.
+
+![Lumo Eye protector with animated northern lights above mountains, a countdown and a Skip break button](docs/brand/readme/lumo/eye-break-aurora.gif)
+
+*Eight seconds of a break, shown over a gray desktop. The lights pause in battery saver.*
+
+Turn on **Eye protector** in **Add-ons**, then open **Settings › Eye protector › Test 5s break** to try it. You can change the interval, schedule longer breaks or pause supported videos during a break.
+
 <table>
 <tr>
 <td width="50%" valign="top">
@@ -88,7 +98,8 @@ CPU, GPU, memory, drives, network and battery in one place, plus optional FPS re
 
 | | |
 | --- | --- |
-| **Compact views** | Scroll up or down over the closed island to cycle Time, Performance (CPU · GPU · RAM) and Network. |
+| **Compact views** | Scroll up or down over the closed island to cycle Time, Performance (CPU · GPU · RAM), Network, and (when enabled) AI usage. |
+| **AI usage** | Optional local tracker for Codex, Claude Code and Antigravity plan limits with pace markers, runout warnings and reset notices. Enable it from Add-ons. |
 | **Shelf** | Keep files and links close, then drag them into any app. |
 | **Tasks** | A small local to-do list. |
 | **Eye protector** | Optional 20-20-20 rest reminders that track active screen time, pause while you're idle and reset after five minutes away. Enable it from Add-ons. |
@@ -100,9 +111,18 @@ CPU, GPU, memory, drives, network and battery in one place, plus optional FPS re
 
 </details>
 
-### Classic or Pill
+### Make the island yours
 
-Choose an island that meets the top edge, or a floating pill with a little space around it. Same pages, same controls. Switch any time in **Settings › Appearance**.
+In **Settings › Appearance**, choose **Classic** to attach the island to the top edge or **Pill** to float it just below. Use **Dark**, **Light** or **Auto** with either shape.
+
+| Effect | How it looks |
+| --- | --- |
+| **Default** | A solid surface with no border. |
+| **Mica** | Wallpaper colors mixed with a soft blur of the windows behind the island. |
+| **Glassmorphism** | Frosted glass with a subtle highlight along the edge. |
+| **Liquid Crystal** | A clearer center with a bright, cool rim that follows the island as it expands. |
+
+For live blur, enable Windows transparency effects on a supported Windows 11 desktop. Lumo uses a tinted background when the native effect is unavailable.
 
 <div align="center">
 <img src="docs/brand/readme/lumo/pill-9f103a9a843f.png" alt="The Music page in Lumo's Pill theme, floating below the top edge" width="88%">
@@ -125,6 +145,8 @@ Choose an island that meets the top edge, or a floating pill with a little space
 | **SHA256SUMS.txt** | Check that your download's SHA-256 matches. |
 
 Windows 10 & 11 · x64. Stable releases update Scoop and submit WinGet manifests for review ([details](docs/package-managers.md)).
+
+**Upgrading from 2026.1221.2?** This version removes the built-in browser, pinned web apps, app launcher, Search and AI Companion. [Read the upgrade notes](docs/release-notes/v2026.1229.1.md) before installing.
 
 ### Your first minute
 
@@ -197,6 +219,19 @@ Settings, tasks and focus history stay on your PC. Synced lyrics lookups use the
 ## Guides
 
 <details>
+<summary><b>AI usage and plan limits</b></summary>
+
+<br>
+
+Enable **AI usage** from **Add-ons**, then click the card to open **Settings › AI usage**. Each provider (**Codex**, **Claude Code**, **Antigravity**) has its own switch and **Notify** toggle.
+
+- **Codex** reads rate-limit events from local `rollout-*.jsonl` files automatically.
+- **Claude Code** tracks local activity/tokens automatically; paste `/usage` output (or write a JSON snapshot to `%LOCALAPPDATA%\Lumo\ai-usage\claude.json`) for plan-limit bars.
+- **Antigravity** watches the local folder as a change trigger; paste `/usage` output (or write `%LOCALAPPDATA%\Lumo\ai-usage\antigravity.json`) for Gemini and Claude pool bars.
+- Notices include a **Hide** button that silences that window until its next reset cycle. Optional **Show on closed island** adds an AI summary (`Cx · Cl · Ag`) to the scroll cycle.
+</details>
+
+<details>
 <summary><b>Music, local lyrics and downloaded lyrics</b></summary>
 
 <br>
@@ -205,7 +240,9 @@ Under **Settings › Music & lyrics**, enable **Use local lyrics** and choose yo
 
 **Save downloaded lyrics** uses the song's exact filename with a `.lrc` extension, beside the song or in a separate download folder. Existing files are kept, and ambiguous or unmatched songs are not saved.
 
-The **LRC** button controls closed-island lyrics. The mini-player button beside Pin opens a resizable lyrics player. Scroll over the expanded player to change tracks: up for previous, down for next (**Settings › Music & lyrics › Scroll to change tracks**). Word-by-word lyrics can highlight each word as it is sung when timed data is available. Korean and Chinese pronunciation can appear beneath the original text.
+The **LRC** button controls closed-island lyrics. The mini-player button beside Pin opens a resizable lyrics player. Scroll over the expanded player to change tracks: up for previous, down for next (**Settings › Music & lyrics › Scroll to change tracks**). Word-by-word lyrics can highlight each word as it is sung when timed data is available. Turn on **Lyrics pronunciation** for romanized Korean and Chinese readings. English lines keep their normal spacing, even when a verse switches languages.
+
+**Audio-reactive equalizer** uses the sound playing through your Windows output device to animate the bars on the closed island. Turn it off in **Settings › Music & lyrics** for a gentle wave instead.
 
 Apple Music works through Windows media controls. Matched lyrics from LRCLIB and local lyric files work without an Apple Music token.
 </details>
@@ -224,6 +261,8 @@ Open **Shelf › Phone**, connect both devices to the same Wi-Fi, and scan the Q
 <br>
 
 Switch on **Eye protector** in **Add-ons**, or click its card to open **Settings › Eye protector**. Select **Test 5s break** to preview the reminder without resetting your session.
+
+**Turn off reminders** disables Eye protector until you switch it back on.
 
 By default, every 20 minutes of active screen time brings up a 20-second reminder to look at something at least 6 metres (20 feet) away. Optional longer breaks and reminder chimes can be turned on in Settings; sounds start off.
 

@@ -18,7 +18,7 @@ use lumo_core::lrc::{parse_lrc, Lyrics};
 use lumo_core::phonedrop::QrMatrix;
 use lumo_core::pomodoro::{Phase as PomoPhase, RunState};
 use lumo_core::power::{PowerReading, PsuReading, Rail};
-use lumo_core::settings::{IdleStyle, Theme};
+use lumo_core::settings::{Effect, IdleStyle, Style, Theme};
 use lumo_core::shelf::ShelfItem;
 use lumo_core::frames::FrameRate;
 use lumo_core::sysmon::{
@@ -628,6 +628,21 @@ enum Scene {
     UpdateSheet,
     /// The Update sheet once Windows has the Setup: Install now, or on next start.
     UpdateReady,
+    /// AI usage page with demo snapshots for all three providers.
+    AiUsageAll,
+    /// AI usage page with Claude Code switched off.
+    AiUsageClaudeOff,
+    /// AI usage page with all three providers switched off.
+    AiUsageAllOff,
+    /// Settings → AI usage section.
+    AiUsageSettings,
+    /// Closed-island AI usage notices.
+    AiUsageNoticeThreshold,
+    AiUsageNoticeRunout,
+    AiUsageNoticeExhausted,
+    AiUsageNoticeReset,
+    /// Closed-island compact AI usage readout.
+    AiUsageCompact,
 }
 
 /// A later release than this build, as the update file describes one.
@@ -659,7 +674,7 @@ const SAMPLE_SCRIPT: &str = "Hi everyone, this one takes two minutes. Today I'll
 Drop any file on the island and it waits on the Shelf. Press the phone button, scan the code, and the file is on your phone. \
 No cable, no account, nothing to install on the phone.\n\nThat's it. Thanks for watching.";
 
-const SCENES: [Scene; 55] = [
+const SCENES: [Scene; 64] = [
     Scene::IdleClock,
     Scene::IdleEyes,
     Scene::Media,
@@ -727,6 +742,15 @@ const SCENES: [Scene; 55] = [
     Scene::MediaLyricLong,
     Scene::MediaLyricShort,
     Scene::MusicLrcOff,
+    Scene::AiUsageAll,
+    Scene::AiUsageClaudeOff,
+    Scene::AiUsageAllOff,
+    Scene::AiUsageSettings,
+    Scene::AiUsageNoticeThreshold,
+    Scene::AiUsageNoticeRunout,
+    Scene::AiUsageNoticeExhausted,
+    Scene::AiUsageNoticeReset,
+    Scene::AiUsageCompact,
 ];
 
 impl Scene {
@@ -785,6 +809,15 @@ impl Scene {
             Scene::SettingsUpdate => "page-settings-update".into(),
             Scene::UpdateSheet => "page-update-sheet".into(),
             Scene::UpdateReady => "page-update-ready".into(),
+            Scene::AiUsageAll => "page-ai-usage-all".into(),
+            Scene::AiUsageClaudeOff => "page-ai-usage-claude-off".into(),
+            Scene::AiUsageAllOff => "page-ai-usage-all-off".into(),
+            Scene::AiUsageSettings => "settings-ai-usage".into(),
+            Scene::AiUsageNoticeThreshold => "ai-usage-notice-threshold".into(),
+            Scene::AiUsageNoticeRunout => "ai-usage-notice-runout".into(),
+            Scene::AiUsageNoticeExhausted => "ai-usage-notice-exhausted".into(),
+            Scene::AiUsageNoticeReset => "ai-usage-notice-reset".into(),
+            Scene::AiUsageCompact => "compact-ai-usage".into(),
         }
     }
 
@@ -813,6 +846,8 @@ impl Scene {
             | Scene::SystemPowerEstimate => Some(PageKind::System),
             Scene::ShelfPairing | Scene::ShelfPaired | Scene::ShelfPairedPhones => Some(PageKind::Shelf),
             Scene::ScriptReading | Scene::ScriptRecorder => Some(PageKind::Script),
+            Scene::AiUsageAll | Scene::AiUsageClaudeOff | Scene::AiUsageAllOff => Some(PageKind::Usage),
+            Scene::AiUsageSettings => Some(PageKind::Settings),
             _ => None,
         }
     }
@@ -827,6 +862,7 @@ impl Scene {
             Self::GearClick => Some(Section::General),
             Self::SettingsStayOnTop | Self::SettingsAsideStay => Some(Section::Display),
             Self::SettingsUpdate | Self::UpdateSheet | Self::UpdateReady => Some(Section::About),
+            Self::AiUsageSettings => Some(Section::AiUsage),
             _ => None,
         }
     }
@@ -983,8 +1019,11 @@ pub struct SelfTest {
     /// the next line on a held clock, one frame per refresh at that rate.
     scroll_hz: Option<f64>,
     dpi_applied: bool,
-    /// LUMO_SELFTEST_THEME=classic|pill: run every scene in that theme.
+    /// LUMO_SELFTEST_STYLE=classic|pill: run every scene in that style.
+    style: Style,
+    /// LUMO_SELFTEST_THEME=pure_black|mica|glassmorphism (or legacy classic|pill).
     theme: Theme,
+    effect: Effect,
     local_lyrics: bool,
     /// The frame budget the scenes were held to (for the report).
     budget_ms: f64,
@@ -1050,9 +1089,24 @@ impl SelfTest {
             media_loop: std::env::var("LUMO_SELFTEST_LOOP").is_ok_and(|v| v.trim() == "1"),
             scroll_hz: std::env::var("LUMO_SELFTEST_SCROLL").ok().and_then(|v| v.trim().parse().ok()).filter(|hz: &f64| (20.0..=500.0).contains(hz)),
             dpi_applied: false,
+            style: {
+                let raw_style = std::env::var("LUMO_SELFTEST_STYLE").ok().map(|v| v.trim().to_ascii_lowercase());
+                let raw_theme = std::env::var("LUMO_SELFTEST_THEME").ok().map(|v| v.trim().to_ascii_lowercase());
+                match raw_style.as_deref().or(raw_theme.as_deref()) {
+                    Some("pill") => Style::Pill,
+                    _ => Style::Classic,
+                }
+            },
             theme: match std::env::var("LUMO_SELFTEST_THEME").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-                Ok("pill") => Theme::Pill,
-                _ => Theme::Classic,
+                Ok("light") => Theme::Light,
+                Ok("auto") => Theme::Auto,
+                _ => Theme::Dark,
+            },
+            effect: match std::env::var("LUMO_SELFTEST_EFFECT").or_else(|_| std::env::var("LUMO_SELFTEST_THEME")).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                Ok("liquid_crystal") => Effect::LiquidCrystal,
+                Ok("mica") => Effect::Mica,
+                Ok("glassmorphism") | Ok("glass") => Effect::Glassmorphism,
+                _ => Effect::Default,
             },
             local_lyrics: std::env::var("LUMO_SELFTEST_LOCAL_LYRICS").is_ok_and(|v| v.trim() == "1"),
             budget_ms: FRAME_BUDGET_MS,
@@ -1450,9 +1504,13 @@ impl SelfTest {
             executable: "c:\\apps\\music.exe".into(), name: "Media Player".into(), maximized_here: false,
         });
         if self.local_lyrics { st.settings.music_directory = "C:\\Music".into(); }
-        if st.settings.theme != self.theme {
-            st.settings.theme = self.theme;
+        if st.settings.style != self.style {
+            st.settings.style = self.style;
             st.accent = palette::BLUE;
+        }
+        if st.settings.theme != self.theme || st.settings.effect != self.effect {
+            st.settings.theme = self.theme;
+            st.settings.effect = self.effect;
         }
         let st = &mut app.st;
         st.power = fake_power(scene == Scene::ChargingHud);
@@ -1547,9 +1605,134 @@ impl SelfTest {
                 until,
                 action: Some(NoticeAction::OpenPage(PageKind::Shelf)),
                 inline: None,
+                ai_window: None,
+            }),
+            Scene::AiUsageNoticeThreshold => Some(Notice {
+                icon: Icon::Sparkles,
+                color: palette::ORANGE,
+                title: "Claude · 5-hour at 90%".into(),
+                title_dim: String::new(),
+                subtitle: "resets 17:23".into(),
+                until,
+                action: Some(NoticeAction::OpenPage(PageKind::Usage)),
+                inline: Some(crate::state::InlineAction::Hide),
+                ai_window: None,
+            }),
+            Scene::AiUsageNoticeRunout => Some(Notice {
+                icon: Icon::Sparkles,
+                color: palette::ORANGE,
+                title: "Codex · weekly runs out ~16:40".into(),
+                title_dim: String::new(),
+                subtitle: "resets Thu 17:00".into(),
+                until,
+                action: Some(NoticeAction::OpenPage(PageKind::Usage)),
+                inline: Some(crate::state::InlineAction::Hide),
+                ai_window: None,
+            }),
+            Scene::AiUsageNoticeExhausted => Some(Notice {
+                icon: Icon::Sparkles,
+                color: palette::RED,
+                title: "Antigravity · Gemini 5-hour used up".into(),
+                title_dim: String::new(),
+                subtitle: "back at 18:05".into(),
+                until,
+                action: Some(NoticeAction::OpenPage(PageKind::Usage)),
+                inline: Some(crate::state::InlineAction::Hide),
+                ai_window: None,
+            }),
+            Scene::AiUsageNoticeReset => Some(Notice {
+                icon: Icon::CheckCircle,
+                color: palette::GREEN,
+                title: "Claude · 5-hour limit reset ✓".into(),
+                title_dim: String::new(),
+                subtitle: "Ready to use again".into(),
+                until,
+                action: Some(NoticeAction::OpenPage(PageKind::Usage)),
+                inline: Some(crate::state::InlineAction::Hide),
+                ai_window: None,
             }),
             _ => None,
         };
+        // AI usage demo snapshots (strictly in-memory demo data, no files/processes read).
+        let ai_scene = matches!(
+            scene,
+            Scene::AiUsageAll
+                | Scene::AiUsageClaudeOff
+                | Scene::AiUsageAllOff
+                | Scene::AiUsageSettings
+                | Scene::AiUsageNoticeThreshold
+                | Scene::AiUsageNoticeRunout
+                | Scene::AiUsageNoticeExhausted
+                | Scene::AiUsageNoticeReset
+                | Scene::AiUsageCompact
+        );
+        st.settings.ai_usage = lumo_core::settings::AiUsageSettings::default();
+        st.store.ai_usage = lumo_core::aiusage::PersistedState::default();
+        st.closed_view = lumo_core::settings::ClosedView::Time;
+        if ai_scene {
+            use lumo_core::aiusage::{Provider, ProviderSnapshot, ProviderStatus, Source, TokenTotals, UsageWindow, WindowKind};
+            st.settings.ai_usage.enabled = true;
+            st.settings.ai_usage.compact_view = scene == Scene::AiUsageCompact;
+            if scene == Scene::AiUsageClaudeOff {
+                let mut ps = st.settings.ai_usage.provider(Provider::ClaudeCode);
+                ps.enabled = false;
+                st.settings.ai_usage.set_provider(Provider::ClaudeCode, ps);
+            } else if scene == Scene::AiUsageAllOff {
+                for &p in Provider::ALL {
+                    let mut ps = st.settings.ai_usage.provider(p);
+                    ps.enabled = false;
+                    st.settings.ai_usage.set_provider(p, ps);
+                }
+            }
+            let u = st.unix;
+            let codex_snap = ProviderSnapshot {
+                provider: Provider::Codex,
+                windows: vec![
+                    UsageWindow::new(Provider::Codex, None, WindowKind::FiveHour, 42.0, u + 2 * 3600 + 14 * 60, u - 60, Source::LocalFile),
+                    UsageWindow::new(Provider::Codex, None, WindowKind::Weekly, 18.0, u + 4 * 86_400, u - 60, Source::LocalFile),
+                ],
+                plan: Some("Plus".into()),
+                credits: None,
+                tokens_today: Some(TokenTotals { input: 24_000, output: 3_100, cached_input: 8_000, day_key: "2026-12-29".into() }),
+                status: ProviderStatus::Ok,
+                status_note: None,
+            };
+            let claude_snap = ProviderSnapshot {
+                provider: Provider::ClaudeCode,
+                windows: vec![
+                    UsageWindow::new(Provider::ClaudeCode, None, WindowKind::FiveHour, 78.0, u + 3600 + 20 * 60, u - 120, Source::LocalFile),
+                    UsageWindow::new(Provider::ClaudeCode, None, WindowKind::Weekly, 62.0, u + 3 * 86_400, u - 120, Source::LocalFile),
+                ],
+                plan: Some("Max".into()),
+                credits: None,
+                tokens_today: Some(TokenTotals { input: 112_000, output: 19_400, cached_input: 45_000, day_key: "2026-12-29".into() }),
+                status: ProviderStatus::Ok,
+                status_note: None,
+            };
+            let ag_snap = ProviderSnapshot {
+                provider: Provider::Antigravity,
+                windows: vec![
+                    UsageWindow::new(Provider::Antigravity, Some("Gemini models".into()), WindowKind::FiveHour, 40.0, u + 3 * 3600, u - 90, Source::LocalFile),
+                    UsageWindow::new(Provider::Antigravity, Some("Gemini models".into()), WindowKind::Weekly, 24.0, u + 5 * 86_400, u - 90, Source::LocalFile),
+                    UsageWindow::new(Provider::Antigravity, Some("Claude models".into()), WindowKind::FiveHour, 91.0, u + 45 * 60, u - 90, Source::LocalFile),
+                ],
+                plan: Some("Google AI Pro".into()),
+                credits: Some("420 prompt · 850 flow".into()),
+                tokens_today: None,
+                status: ProviderStatus::Ok,
+                status_note: None,
+            };
+            for s in [codex_snap, claude_snap, ag_snap] {
+                st.store.ai_usage.snapshots.insert(s.provider.id().to_string(), s);
+            }
+            // Add a fast-rising history sample for Claude 5-hour so predicted runout displays.
+            st.store.ai_usage.history.record(&UsageWindow::new(Provider::ClaudeCode, None, WindowKind::FiveHour, 56.0, u + 4800, u - 1200, Source::LocalFile));
+            st.store.ai_usage.history.record(&UsageWindow::new(Provider::ClaudeCode, None, WindowKind::FiveHour, 78.0, u + 4800, u, Source::LocalFile));
+            if scene == Scene::AiUsageCompact {
+                st.closed_view = lumo_core::settings::ClosedView::Ai;
+            }
+        }
+        st.addons.insert(lumo_core::addons::AI_USAGE.id, if st.settings.ai_usage.enabled { AddonStatus::Ready } else { AddonStatus::Off });
         // Script reader: on for the Script page's scenes, off (no tab) elsewhere.
         let script = scene.page() == Some(PageKind::Script) || scene == Scene::AddonsScriptOn;
         st.settings.set_addon(SCRIPT_READER.id, script);
@@ -1738,11 +1921,11 @@ impl SelfTest {
             let cx = ((body.x + body.w / 2.0) * scale).floor() as i32;
             // 3 DIPs inside the body's top edge: the window's top rows where
             // the island hangs from the edge, below the gap where it floats.
-            let pill = crate::pill::on(self.theme);
+            let pill = crate::pill::on(self.style);
             let edge = if pill { body.y } else { 0.0 };
             let top = ((edge + 3.0) * scale).round() as i32;
             let [b, g, r, a] = frame.at(cx, top);
-            let ground = rgb8(lumo_core::look::of(self.theme).ground);
+            let ground = rgb8(lumo_core::look::of(self.style, self.theme == Theme::Light, self.effect).ground);
             let off = [r, g, b].iter().zip(ground).map(|(&p, q)| p.abs_diff(q)).max().unwrap_or(0);
             let inside = if pill { ", 3 DIPs inside the floating body" } else { "" };
             checks.push(check(
@@ -1772,7 +1955,7 @@ impl SelfTest {
                 ));
             }
 
-            let look = lumo_core::look::of(self.theme);
+            let look = lumo_core::look::of(self.style, self.theme == Theme::Light, self.effect);
             let area = body;
             let lit = frame.content_pixels(area, scale, rgb8(look.ground));
             checks.push(check("content-drawn", lit >= 20, format!("{lit} content pixels inside the island")));

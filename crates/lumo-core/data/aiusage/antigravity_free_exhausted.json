@@ -1,0 +1,14 @@
+{
+  "plan": "Free",
+  "quotas": [
+    {
+      "label": "Gemini pool",
+      "remainingFraction": 0.0,
+      "resetTime": "2027-01-05T00:00:00Z"
+    },
+    {
+      "label": "Claude / other models",
+      "remainingFraction": 0.8
+    }
+  ]
+}

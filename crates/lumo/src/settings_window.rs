@@ -9,7 +9,7 @@ use crate::pill::status;
 use crate::state::AppState;
 use crate::ui::{wid, wid_n, Hit, Input, MouseButton, PillStyle, Ui};
 use lumo_core::geom::{palette, Color, Point, Rect};
-use lumo_core::settings::{IdleStyle, MonitorChoice, Theme};
+use lumo_core::settings::{Effect, IdleStyle, MonitorChoice, Style, Theme};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{InvalidateRect};
@@ -36,19 +36,20 @@ pub(crate) enum Section {
     Music,
     Focus,
     Eyes,
+    AiUsage,
     Notifications,
     Shortcuts,
     About,
 }
 
 impl Section {
-    pub(crate) const ALL: [Self; 9] = [Self::General, Self::Display, Self::Appearance, Self::Music, Self::Focus, Self::Eyes, Self::Notifications, Self::Shortcuts, Self::About];
-    pub(crate) fn key(self)->&'static str {match self{Self::General=>"general",Self::Display=>"display",Self::Appearance=>"appearance",Self::Music=>"music",Self::Focus=>"focus",Self::Eyes=>"eyes",Self::Notifications=>"notifications",Self::Shortcuts=>"shortcuts",Self::About=>"about"}}
+    pub(crate) const ALL: [Self; 10] = [Self::General, Self::Display, Self::Appearance, Self::Music, Self::Focus, Self::Eyes, Self::AiUsage, Self::Notifications, Self::Shortcuts, Self::About];
+    pub(crate) fn key(self)->&'static str {match self{Self::General=>"general",Self::Display=>"display",Self::Appearance=>"appearance",Self::Music=>"music",Self::Focus=>"focus",Self::Eyes=>"eyes",Self::AiUsage=>"ai_usage",Self::Notifications=>"notifications",Self::Shortcuts=>"shortcuts",Self::About=>"about"}}
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Shortcuts => "Shortcut guide",
             Self::General => "General", Self::Display => "Display", Self::Appearance => "Appearance",
-            Self::Music => "Music & lyrics", Self::Focus => "Focus", Self::Eyes=>"Eye protector", Self::Notifications => "Notifications", Self::About => "About",
+            Self::Music => "Music & lyrics", Self::Focus => "Focus", Self::Eyes=>"Eye protector", Self::AiUsage=>"AI usage", Self::Notifications => "Notifications", Self::About => "About",
         }
     }
     fn description(self) -> &'static str {
@@ -59,6 +60,7 @@ impl Section {
             Self::Appearance => "Give your island a look that feels like you.",
             Self::Music => "Choose how music and lyrics appear on your island.",
             Self::Eyes=>"Rest reminders pause after one idle minute and reset after five.",
+            Self::AiUsage=>"Plan limits, pre-runout warnings and reset notices for your AI tools.",
             Self::Focus => "Set a comfortable rhythm for focused work and breaks.",
             Self::Notifications => "Choose which updates appear on your island.",
             Self::About => "Lumo, a little space for your day.",
@@ -68,7 +70,7 @@ impl Section {
         match self {
             Self::Shortcuts => Icon::App,
             Self::General => Icon::Gear, Self::Display => Icon::App, Self::Appearance => Icon::Moon,
-            Self::Music => Icon::Music, Self::Focus => Icon::Timer, Self::Eyes=>Icon::Eye, Self::Notifications => Icon::Volume, Self::About => Icon::Circle,
+            Self::Music => Icon::Music, Self::Focus => Icon::Timer, Self::Eyes=>Icon::Eye, Self::AiUsage=>Icon::Sparkles, Self::Notifications => Icon::Volume, Self::About => Icon::Circle,
         }
     }
     fn color(self) -> Color {
@@ -76,7 +78,7 @@ impl Section {
             Self::Shortcuts => Color::rgba(0.42,0.62,0.92,1.0),
             Self::General | Self::About => Color::rgba(0.52, 0.53, 0.56, 1.0),
             Self::Display => Color::rgba(0.39, 0.35, 0.9, 1.0), Self::Appearance => Color::rgba(0.62, 0.38, 0.82, 1.0),
-            Self::Music => Color::rgba(0.94, 0.22, 0.4, 1.0), Self::Eyes=>Color::hex(0x199B83), Self::Focus => Color::rgba(0.96, 0.49, 0.18, 1.0),
+            Self::Music => Color::rgba(0.94, 0.22, 0.4, 1.0), Self::Eyes=>Color::hex(0x199B83), Self::AiUsage=>Color::hex(0x5E5CE6), Self::Focus => Color::rgba(0.96, 0.49, 0.18, 1.0),
             Self::Notifications => Color::rgba(0.16, 0.65, 0.82, 1.0),
         }
     }
@@ -89,7 +91,6 @@ pub struct SettingsWindow {
     hits: Vec<Hit>,
     section: Section,
     keyboard_focus: Option<u64>,
-    raised_for_open: bool,
     horizontal_pager: lumo_core::navigation::WheelPager,
     scroll: f32,
     max_scroll: f32,
@@ -130,14 +131,19 @@ impl SettingsWindow {
             let _ = GetWindowRect(anchor, &mut rect);
             let x = (rect.left + (rect.right - rect.left - width) / 2)
                 .clamp(monitor.work.left, (monitor.work.right - width).max(monitor.work.left));
-            let y = monitor.work.top + ((monitor.work.bottom - monitor.work.top - height) / 2).max(0);
+            // Keep the Settings window below the resting island band so it never opens over the island.
+            let top_clear = (56.0 * scale).round() as i32;
+            let centered_y = monitor.work.top + ((monitor.work.bottom - monitor.work.top - height) / 2).max(0);
+            let y = centered_y
+                .max(monitor.work.top + top_clear)
+                .min((monitor.work.bottom - height).max(monitor.work.top));
             let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, class, w!("Lumo Settings"),
                 WS_POPUP | WS_SYSMENU, x, y, width, height, None, None, instance, None)?;
             let gfx = match Gfx::static_window(scale * 96.0, hwnd) {
                 Ok(gfx) => gfx,
                 Err(e) => { let _ = DestroyWindow(hwnd); return Err(e); }
             };
-            Ok(Self { hwnd, gfx, input: Input::default(), hits: Vec::new(), section: Section::General, keyboard_focus: None, raised_for_open: false, horizontal_pager: Default::default(), scroll: 0.0, max_scroll: 0.0, scroll_section: Section::General })
+            Ok(Self { hwnd, gfx, input: Input::default(), hits: Vec::new(), section: Section::General, keyboard_focus: None, horizontal_pager: Default::default(), scroll: 0.0, max_scroll: 0.0, scroll_section: Section::General })
         }
     }
 
@@ -149,37 +155,14 @@ impl SettingsWindow {
     pub fn show_about(&mut self) { self.section = Section::About; self.scroll = 0.0; self.show(); }
 
     pub fn show(&mut self) {
-        // The island is topmost. Give Settings priority for this explicit open,
-        // then release it on deactivation instead of permanently pinning it.
-        self.raise_for_open();
+        // Never make Settings topmost: the Dynamic Island always stays above it.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        if unsafe { GetForegroundWindow() } != self.hwnd {
-            self.release_open_priority();
-        }
-        self.invalidate();
-    }
-
-    fn raise_for_open(&mut self) {
-        self.raised_for_open = unsafe {
-            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
-        }.is_ok();
-    }
-
-    fn release_open_priority(&mut self) {
-        if !self.raised_for_open { return; }
-        self.raised_for_open = false;
-        unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            let _ = SetForegroundWindow(self.hwnd);
         }
-    }
-
-    pub fn has_open_priority(&self) -> bool {
-        self.raised_for_open && unsafe { GetForegroundWindow() } == self.hwnd
+        self.invalidate();
     }
 
     pub fn invalidate(&self) {
@@ -285,8 +268,6 @@ impl SettingsWindow {
             match msg {
                 WM_TIMER if wp.0==71 => {let _=KillTimer(self.hwnd,71);}
                 WM_ACTIVATE => {
-                    if (wp.0 & 0xffff) as u32 == WA_INACTIVE { self.release_open_priority(); }
-                    // Keep the default activation/focus handling.
                     return None;
                 }
                 WM_ERASEBKGND => return Some(LRESULT(1)),
@@ -383,8 +364,7 @@ impl SettingsWindow {
                         _ => return None,
                     }
                 }
-                WM_SIZE => { if wp.0 as u32 == SIZE_MINIMIZED { self.release_open_priority(); } }
-                WM_SHOWWINDOW => { if wp.0 == 0 { self.release_open_priority(); } }
+                WM_SIZE | WM_SHOWWINDOW => {}
                 _ => return None,
             }
         }
@@ -495,33 +475,39 @@ fn draw_section(ui: &mut Ui, st: &mut AppState, section: Section, area: Rect) ->
 
         }
         Section::Appearance => {
-            f.group(ui, "Island style", 2);
-            let themes = [Theme::Classic, Theme::Pill];
-            if let Some(i) = f.choices(ui, "preferences.theme", "Theme", &["Classic", "Pill"], themes.iter().position(|&v| v == st.settings.theme).unwrap_or(0)) { st.settings.theme = themes[i]; }
-            let looks = status::looks(st.settings.theme);
+            f.group(ui, "Island appearance", 4);
+            let styles = [Style::Classic, Style::Pill];
+            if let Some(i) = f.choices(ui, "preferences.style", "Style", &["Classic", "Pill"], styles.iter().position(|&v| v == st.settings.style).unwrap_or(0)) { st.settings.style = styles[i]; }
+            let themes = [Theme::Dark, Theme::Light, Theme::Auto];
+            if let Some(i) = f.choices(ui, "preferences.theme", "Theme", &["Dark", "Light", "Auto"], themes.iter().position(|&v| v == st.settings.theme).unwrap_or(0)) { st.settings.theme = themes[i]; }
+            let effects = Effect::ALL;
+            if let Some(i) = f.choices(ui, "preferences.effect", "Effect", &effects.map(Effect::label), effects.iter().position(|&v| v == st.settings.effect).unwrap_or(0)) { st.settings.effect = effects[i]; }
+            let looks = status::looks(st.settings.style);
             let names: Vec<_> = looks.iter().map(|look| match look { IdleStyle::Clock => "Clock", IdleStyle::Eyes => "Eyes", IdleStyle::Minimal => "Minimal", IdleStyle::Hidden => "Hidden", IdleStyle::Status => "Status" }).collect();
-            if let Some(i) = f.choices(ui, "preferences.idle", "When nothing is playing", &names, looks.iter().position(|&v| v == status::shown(st.settings.theme, st.settings.idle_style)).unwrap_or(0)) { st.settings.idle_style = looks[i]; }
+            if let Some(i) = f.choices(ui, "preferences.idle", "When nothing is playing", &names, looks.iter().position(|&v| v == status::shown(st.settings.style, st.settings.idle_style)).unwrap_or(0)) { st.settings.idle_style = looks[i]; }
             f.end();
-            ui.c.text("Changes apply immediately.", Rect::new(f.x + 4.0, f.y, f.w - 8.0, 48.0), &TextStyle::footnote().color(palette::TEXT_DIM).wrap().top());
+            let note = st.material_fallback.as_deref().unwrap_or("Changes apply immediately.");
+            ui.c.text(note, Rect::new(f.x + 4.0, f.y, f.w - 8.0, 48.0), &TextStyle::footnote().color(if st.material_fallback.is_some() { palette::ORANGE } else { palette::TEXT_DIM }).wrap().top());
             f.y+=48.0;
-            f.group(ui,"Clock & compact views",5);
+            f.group(ui,"Clock & compact views",4);
             if let Some(i)=f.choices(ui,"preferences.time-format","Time format",&["24 hour","12 hour"],usize::from(!st.settings.use_24h)){st.settings.use_24h=i==0;}
             use lumo_core::settings::{ClockFont,ClockColor};
             let fonts=[ClockFont::System,ClockFont::Rounded,ClockFont::Mono,ClockFont::Serif];
             if let Some(i)=f.choices(ui,"preferences.clock-font","Clock font",&["System","Rounded","Mono","Serif"],fonts.iter().position(|v|*v==st.settings.clock_font).unwrap_or(0)){st.settings.clock_font=fonts[i];}
             let colors=[ClockColor::White,ClockColor::Blue,ClockColor::Mint,ClockColor::Rose,ClockColor::Gold];
-            if let Some(i)=f.choices(ui,"preferences.clock-color","Clock color",&["White","Blue","Mint","Rose","Gold"],colors.iter().position(|v|*v==st.settings.clock_color).unwrap_or(usize::MAX)){st.settings.clock_color=colors[i];}
-            if f.toggle(ui,"preferences.clock-accent","Windows accent (wallpaper-derived)","Follows Windows accent; Windows chooses how it is derived",Some(st.settings.clock_color==ClockColor::WindowsAccent)){st.settings.clock_color=if st.settings.clock_color==ClockColor::WindowsAccent{ClockColor::White}else{ClockColor::WindowsAccent};}
+            if let Some(i)=f.choices(ui,"preferences.clock-color","Clock color",&["White","Blue","Mint","Rose","Gold"],colors.iter().position(|v|*v==st.settings.clock_color).unwrap_or(0)){st.settings.clock_color=colors[i];}
             if f.toggle(ui,"preferences.closed-scroll","Scroll through compact views","Scroll up or down over the closed island: time, performance, network",Some(st.settings.closed_scroll)){st.settings.closed_scroll=!st.settings.closed_scroll;}
             f.end();
             let time=lumo_core::datetime::fmt_clock(&st.local,st.settings.use_24h);ui.c.text(&time,Rect::new(f.x+16.0,f.y,f.w-32.0,42.0),&crate::closed::clock_style(st,24.0));f.y+=52.0;
         }
         Section::Music => {
-            f.group(ui, "On the island", 7);
+            f.group(ui, "On the island", 9);
             if f.toggle(ui, "preferences.media", "Show playing music", "Track details and playback controls", Some(st.settings.show_media_activity)) { st.settings.show_media_activity = !st.settings.show_media_activity; }
+            if f.toggle(ui, "preferences.music-visualizer", "Audio-reactive equalizer", "React to playing audio; uses gentle wave animation when off", Some(st.settings.music_visualizer)) { st.settings.music_visualizer = !st.settings.music_visualizer; }
             if f.toggle(ui, "preferences.music-lyrics", "Lyrics in Music", "Show lyrics beside the expanded player", Some(st.settings.music_lyrics)) { st.settings.music_lyrics = !st.settings.music_lyrics; }
             if f.toggle(ui, "preferences.music-scroll", "Scroll to change tracks", "Over the player: up for previous, down for next", Some(st.settings.music_scroll_tracks)) { st.settings.music_scroll_tracks = !st.settings.music_scroll_tracks; }
             if f.toggle(ui, "preferences.lyrics", "Lyrics on closed island", "Follow the current line while listening", Some(st.settings.island_lyrics)) { st.settings.island_lyrics = !st.settings.island_lyrics; }
+            if f.toggle(ui, "preferences.lyrics-art", "Show album art with lyrics", "Display the song thumbnail on the closed island while lyrics show", Some(st.settings.island_lyrics_art)) { st.settings.island_lyrics_art = !st.settings.island_lyrics_art; }
             if f.toggle(ui, "preferences.word-lyrics", "Word-by-word lyrics", "Highlight lyrics word by word as they are sung", Some(st.settings.lyrics_word_by_word)) { st.settings.lyrics_word_by_word = !st.settings.lyrics_word_by_word; }
             if f.toggle(ui, "preferences.lyrics-popup", "Lyrics window button", "Show the pop-out button in the Music player", Some(st.settings.lyrics_popup_button)) { st.settings.lyrics_popup_button = !st.settings.lyrics_popup_button; }
             if f.toggle(ui, "preferences.pronunciation", "Lyrics pronunciation", "Romanized Korean and Chinese lyrics", Some(st.settings.lyrics_pronunciation)) { st.settings.lyrics_pronunciation = !st.settings.lyrics_pronunciation; }
@@ -623,6 +609,121 @@ fn draw_section(ui: &mut Ui, st: &mut AppState, section: Section, area: Rect) ->
             }
             f.end();
             if test{st.cmd(Command::TestEyes);}
+        }
+        Section::AiUsage => {
+            use lumo_core::aiusage::Provider;
+            let cfg = &mut st.settings.ai_usage;
+            f.group(ui, "Master switch", 1);
+            if f.toggle(ui, "aiusage.enabled", "AI usage", "Track plan limits, runout warnings and resets", Some(cfg.enabled)) {
+                cfg.enabled = !cfg.enabled;
+            }
+            f.end();
+
+            f.group(ui, "Services", 4);
+            for (i, &provider) in Provider::ALL.iter().enumerate() {
+                let mut ps = cfg.provider(provider);
+                let detected = st.ai_usage_detected.get(provider.id()).copied().unwrap_or(true);
+                let base_hint = match provider {
+                    Provider::Codex => "Reads %USERPROFILE%\\.codex. Nothing is sent.",
+                    Provider::ClaudeCode => "Reads %USERPROFILE%\\.claude. Paste /usage for limits.",
+                    Provider::Antigravity => "Watches Antigravity folder. Paste /usage or add snapshot.",
+                    _ => "",
+                };
+                let hint = if detected {
+                    base_hint.to_string()
+                } else {
+                    format!("Not found on this PC · {base_hint}")
+                };
+
+                let r = Rect::new(f.x + 16.0, f.y, f.w - 32.0, 62.0);
+                ui.c.text(provider.display_name(), Rect::new(r.x, r.y + 10.0, r.w - 190.0, 22.0), &TextStyle::body());
+                ui.c.text(&hint, Rect::new(r.x, r.y + 33.0, r.w - 190.0, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+
+                // Notify sub-switch (greyed at 0.30 alpha while provider is off).
+                let notify_alpha = if ps.enabled { 1.0 } else { 0.30 };
+                let notify_lbl = Rect::new(r.right() - 160.0, r.y + 20.0, 46.0, 22.0);
+                let notify_sw = Rect::new(r.right() - 110.0, r.y + 18.0, 38.0, 24.0);
+                ui.c.with_alpha(notify_alpha, |c| {
+                    c.text("Notify", notify_lbl, &TextStyle::footnote().color(palette::TEXT_DIM).right());
+                    draw_switch(c, notify_sw, ps.notify, GREEN);
+                });
+                if ps.enabled && ui.button(wid_n("aiusage.provider.notify", i as u64), notify_sw.inset(-4.0, -4.0)).clicked {
+                    ps.notify = !ps.notify;
+                    cfg.set_provider(provider, ps.clone());
+                }
+
+                // Provider master switch.
+                let main_sw = Rect::new(r.right() - 46.0, r.y + 18.0, 46.0, 26.0);
+                draw_switch(ui.c, main_sw, ps.enabled, GREEN);
+                if ui.button(wid_n("aiusage.provider.enabled", i as u64), main_sw.inset(-4.0, -4.0)).clicked {
+                    ps.enabled = !ps.enabled;
+                    cfg.set_provider(provider, ps.clone());
+                }
+                f.y += 62.0;
+
+                // Claude Code sub-switch row (local-only safeguard explained clearly).
+                if provider == Provider::ClaudeCode {
+                    let sub_alpha = if ps.enabled { 1.0 } else { 0.30 };
+                    let sr = Rect::new(f.x + 32.0, f.y, f.w - 48.0, 62.0);
+                    ui.c.with_alpha(sub_alpha, |c| {
+                        c.text("Read plan limits from Anthropic", Rect::new(sr.x, sr.y + 10.0, sr.w - 66.0, 22.0), &TextStyle::body());
+                        c.text("Disabled in local-only mode: Lumo never reads .credentials.json.", Rect::new(sr.x, sr.y + 33.0, sr.w - 66.0, 18.0), &TextStyle::footnote().color(palette::TEXT_DIM));
+                        draw_switch(c, Rect::new(sr.right() - 46.0, sr.y + 18.0, 46.0, 26.0), ps.live, GREEN);
+                    });
+                    if ps.enabled && ui.button(wid("aiusage.claude.live"), sr).clicked {
+                        ps.live = !ps.live;
+                        cfg.set_provider(provider, ps);
+                    }
+                    f.y += 62.0;
+                }
+            }
+            f.end();
+
+            f.group(ui, "Warnings", 6);
+            // Multi-select threshold chips: (50) (75) (90) (95)
+            ui.c.text("Warn at", Rect::new(f.x + 16.0, f.y + 8.0, f.w - 32.0, 20.0), &TextStyle::body());
+            let mut cx = f.x + 16.0;
+            for (i, &pct) in [50u8, 75, 90, 95].iter().enumerate() {
+                let on = cfg.thresholds.contains(&pct);
+                let label = format!("{pct}%");
+                let w = ui.pill_width(&label, false, true).max(52.0);
+                let style = if on { PillStyle::Primary(st.accent) } else { PillStyle::Utility };
+                if ui.pill(wid_n("aiusage.threshold", i as u64), Rect::new(cx, f.y + 30.0, w, 26.0), &label, None, style).clicked {
+                    if on {
+                        cfg.thresholds.retain(|&t| t != pct);
+                    } else {
+                        cfg.thresholds.push(pct);
+                        cfg.thresholds.sort_unstable();
+                    }
+                }
+                cx += w + 8.0;
+            }
+            f.y += 62.0;
+
+            let lead_vals = [10u16, 20, 30, 60];
+            if let Some(i) = f.choices(ui, "aiusage.runout-lead", "Warn before running out", &["10 min", "20 min", "30 min", "60 min"], lead_vals.iter().position(|&v| v == cfg.runout_lead_minutes).unwrap_or(1)) {
+                cfg.runout_lead_minutes = lead_vals[i];
+            }
+            if f.toggle(ui, "aiusage.notify-reset", "Reset notices", "Tell me when a limit window resets", Some(cfg.notify_reset)) {
+                cfg.notify_reset = !cfg.notify_reset;
+            }
+            let soon_vals = [0u16, 5, 10, 15];
+            if let Some(i) = f.choices(ui, "aiusage.reset-soon", "Remind before reset", &["Off", "5 min", "10 min", "15 min"], soon_vals.iter().position(|&v| v == cfg.reset_soon_lead_minutes).unwrap_or(2)) {
+                cfg.reset_soon_lead_minutes = soon_vals[i];
+            }
+            if f.toggle(ui, "aiusage.chime", "Chime", "Play a soft chime with AI usage alerts", Some(cfg.chime)) {
+                cfg.chime = !cfg.chime;
+            }
+            if f.toggle(ui, "aiusage.compact", "Show on closed island", "Add an AI readout to the closed-island scroll cycle", Some(cfg.compact_view)) {
+                cfg.compact_view = !cfg.compact_view;
+            }
+            f.end();
+
+            let tw = ui.pill_width("Test notice", false, true);
+            if ui.pill(wid("aiusage.test-notice"), Rect::new(f.x, f.y, tw, 30.0), "Test notice", Some(Icon::Sparkles), PillStyle::Utility).clicked {
+                st.cmd(Command::TestAiUsageNotice);
+            }
+            f.y += 40.0;
         }
         Section::Notifications => {
             f.group(ui, "Popups", 3);
@@ -835,40 +936,26 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Windows desktop"]
-    fn settings_open_priority_is_temporary_and_does_not_move_or_resize() {
+    fn settings_window_stays_behind_topmost_island_and_clears_top_band() {
         unsafe {
             let island = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 w!("STATIC"), w!("Lumo stacking test"), WS_POPUP, 0, 0, 200, 80,
                 None, None, GetModuleHandleW(None).unwrap(), None).unwrap();
             let mut window = SettingsWindow::new(island).unwrap();
             let topmost = |hwnd| GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-            let mut before = RECT::default();
-            GetWindowRect(window.hwnd, &mut before).unwrap();
+            let mut rect = RECT::default();
+            GetWindowRect(window.hwnd, &mut rect).unwrap();
+            let monitor = crate::window::pick_monitor(MonitorChoice::Cursor);
+            assert!(rect.top >= monitor.work.top, "Settings must stay inside the work area below the top edge");
             assert!(!topmost(window.hwnd));
-            window.raise_for_open();
-            assert!(topmost(window.hwnd));
-            assert!(window.raised_for_open);
-            // A subsequently raised Settings window must precede the island.
-            let mut previous = GetWindow(window.hwnd, GW_HWNDPREV).unwrap_or_default();
+            window.show();
+            assert!(!topmost(window.hwnd), "Settings must never become topmost over the island");
+            assert!(topmost(island));
+            let mut previous = GetWindow(island, GW_HWNDPREV).unwrap_or_default();
             while !previous.is_invalid() {
-                assert_ne!(previous, island, "island still covers Settings");
+                assert_ne!(previous, window.hwnd, "Settings must not sit above the topmost island");
                 previous = GetWindow(previous, GW_HWNDPREV).unwrap_or_default();
             }
-            window.message(WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
-            assert!(!topmost(window.hwnd));
-            assert!(!window.raised_for_open);
-            assert!(topmost(island));
-            let mut after = RECT::default();
-            GetWindowRect(window.hwnd, &mut after).unwrap();
-            assert_eq!((before.left, before.top, before.right, before.bottom),
-                       (after.left, after.top, after.right, after.bottom));
-            // Opening again repeats the one-shot lift; hiding/minimizing clears it.
-            window.raise_for_open();
-            window.message(WM_SIZE, WPARAM(SIZE_MINIMIZED as usize), LPARAM(0));
-            assert!(!topmost(window.hwnd));
-            window.raise_for_open();
-            window.message(WM_SHOWWINDOW, WPARAM(0), LPARAM(0));
-            assert!(!topmost(window.hwnd));
             DestroyWindow(island).unwrap();
         }
     }
@@ -885,9 +972,24 @@ mod tests {
         let output = std::env::var_os("LUMO_SETTINGS_QA").map(std::path::PathBuf::from);
         if let Some(dir) = &output { std::fs::create_dir_all(dir).unwrap(); }
         window.section=Section::Appearance;window.draw(&mut st).unwrap();
+        assert!(!window.hits.iter().any(|h| h.id == wid("preferences.clock-accent")), "Windows accent toggle must be removed");
+        window.input.clicked=Some((wid_n("preferences.style",1),MouseButton::Left));window.draw(&mut st).unwrap();
+        assert_eq!(st.settings.style, Style::Pill);
+        window.input.clicked=Some((wid_n("preferences.theme",1),MouseButton::Left));window.draw(&mut st).unwrap();
+        assert_eq!(st.settings.theme, Theme::Light);
+        window.input.clicked=Some((wid_n("preferences.theme",2),MouseButton::Left));window.draw(&mut st).unwrap();
+        assert_eq!(st.settings.theme, Theme::Auto);
+        window.input.clicked=Some((wid_n("preferences.effect",1),MouseButton::Left));window.draw(&mut st).unwrap();
+        assert_eq!(st.settings.effect, Effect::Mica);
+        window.input.clicked=Some((wid_n("preferences.effect",2),MouseButton::Left));window.draw(&mut st).unwrap();
+        assert_eq!(st.settings.effect, Effect::Glassmorphism);
+        for i in [3, 0] {
+            window.input.clicked = Some((wid_n("preferences.effect", i), MouseButton::Left));
+            window.draw(&mut st).unwrap();
+            assert_eq!(st.settings.effect, Effect::ALL[i as usize]);
+        }
         for (id,index)in [("preferences.time-format",1),("preferences.clock-font",2),("preferences.clock-color",4)]{window.input.clicked=Some((wid_n(id,index),MouseButton::Left));window.draw(&mut st).unwrap();}
         assert!(!st.settings.use_24h);assert_eq!(st.settings.clock_font,lumo_core::settings::ClockFont::Mono);assert_eq!(st.settings.clock_color,lumo_core::settings::ClockColor::Gold);
-        window.input.clicked=Some((wid("preferences.clock-accent"),MouseButton::Left));window.draw(&mut st).unwrap();assert_eq!(st.settings.clock_color,lumo_core::settings::ClockColor::WindowsAccent);
         window.input.clicked=Some((wid("preferences.closed-scroll"),MouseButton::Left));window.draw(&mut st).unwrap();assert!(!st.settings.closed_scroll);
         if let Some(dir)=&output{window.scroll=window.max_scroll;let(w,h,p,_,_)=window.selftest_capture(&mut st,Section::Appearance).unwrap();crate::png::save_rgba(dir.join("settings-clock.png"),w as u32,h as u32,&crate::png::pbgra_to_rgba(&p)).unwrap();}
         for (i, section) in Section::ALL.iter().copied().enumerate() {
@@ -924,6 +1026,24 @@ mod tests {
         assert!(!st.settings.open_on_hover);
         assert!(!window.hits.iter().any(|hit| hit.id == wid_n("preferences.hover", 0)));
         window.section = Section::Music;
+        assert!(st.settings.music_visualizer);
+        st.cmds.clear();
+        window.input.clicked = Some((wid("preferences.music-visualizer"), MouseButton::Left));
+        window.draw(&mut st).unwrap();
+        assert!(!st.settings.music_visualizer);
+        assert!(st.cmds.contains(&Command::SaveSettings));
+        window.input.clicked = Some((wid("preferences.music-visualizer"), MouseButton::Left));
+        window.draw(&mut st).unwrap();
+        assert!(st.settings.music_visualizer);
+        assert!(st.settings.island_lyrics_art);
+        st.cmds.clear();
+        window.input.clicked = Some((wid("preferences.lyrics-art"), MouseButton::Left));
+        window.draw(&mut st).unwrap();
+        assert!(!st.settings.island_lyrics_art);
+        assert!(st.cmds.contains(&Command::SaveSettings));
+        window.input.clicked = Some((wid("preferences.lyrics-art"), MouseButton::Left));
+        window.draw(&mut st).unwrap();
+        assert!(st.settings.island_lyrics_art);
         for (id,lyrics,scroll) in [("preferences.music-lyrics",false,true),("preferences.music-scroll",false,false),("preferences.music-lyrics",true,false),("preferences.music-scroll",true,true)] {
             st.cmds.clear();window.input.clicked=Some((wid(id),MouseButton::Left));window.draw(&mut st).unwrap();
             assert_eq!((st.settings.music_lyrics,st.settings.music_scroll_tracks),(lyrics,scroll));

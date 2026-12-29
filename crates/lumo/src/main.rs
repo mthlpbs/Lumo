@@ -19,6 +19,8 @@ mod app;
 #[cfg(windows)]
 mod autostart;
 #[cfg(windows)]
+mod backdrop;
+#[cfg(windows)]
 mod clock;
 mod closed;
 #[cfg(windows)]

@@ -164,11 +164,11 @@ pub fn pending_install() -> bool {
 }
 pub fn new_version_notice(release: &Release, accent: Color, until: f64) -> Notice {
     Notice { icon: Icon::Download, color: accent, title: "Update available".into(), title_dim: release.version.clone(),
-        subtitle: "Open Settings > About to update Lumo".into(), until, action: Some(NoticeAction::OpenUpdate), inline: Some(InlineAction::Hide) }
+        subtitle: "Open Settings > About to update Lumo".into(), until, action: Some(NoticeAction::OpenUpdate), inline: Some(InlineAction::Hide), ai_window: None }
 }
 pub fn updated_notice(headline: Option<String>, until: f64) -> Notice {
     Notice { icon: Icon::CheckCircle, color: palette::GREEN, title: format!("Updated to {VERSION}"), title_dim: String::new(),
-        subtitle: headline.unwrap_or_else(|| "Lumo is up to date".into()), until, action: Some(NoticeAction::OpenUpdate), inline: None }
+        subtitle: headline.unwrap_or_else(|| "Lumo is up to date".into()), until, action: Some(NoticeAction::OpenUpdate), inline: None, ai_window: None }
 }
 fn save(path: &PathBuf, memory: &Memory) {
     if let Err(error) = save_json_atomic(path, memory) { crate::pwarn!("updates: couldn't save {} ({error})", path.display()); }

@@ -1,6 +1,8 @@
-//! Shared expanded Music player for Classic and Pill: artwork and metadata,
-//! a progress row, large transport glyphs and optional inline lyrics.
-//! Reuses the existing timeline, seek path and on-demand animation state.
+//! Shared expanded Music player for Classic and Pill, styled after Apple Music
+//! on macOS: elevated artwork with an ambient color glow, full-width metadata
+//! with a capsule LRC toggle, a clean full-width scrubber with timestamps
+//! underneath, a frosted circular play/pause button, and a recessed frosted
+//! lyrics stage.
 
 use crate::commands::MediaCmd;
 use crate::gfx::{Image, TextStyle, Weight};
@@ -9,29 +11,31 @@ use crate::pages::media::{self as classic, Anim, Frame};
 use crate::state::AppState;
 use crate::ui::{wid, Ui, WidgetId};
 use lumo_core::datetime::fmt_duration;
-use lumo_core::geom::{lerp, palette, Color, Point, Rect};
+use lumo_core::geom::{palette, Color, Point, Rect};
 use lumo_core::svgpath::Seg;
 
-// ---------------------------------------------------------------- layout (spec 6.7)
+// ---------------------------------------------------------------- layout
 
-/// Content height with a media session: the play button's target ends here.
-/// Classic's height, so the card is as tall as Classic's island.
+/// Content height with a media session (kept fixed across all lyrics states).
 const H_SESSION: f32 = classic::H_SESSION;
-/// Content height of the empty card: one row, the size of the art.
-const H_EMPTY: f32 = 104.0;
+/// Content height of the empty card: one row matching the artwork height.
+const H_EMPTY: f32 = 98.0;
 
-const ART: f32 = 104.0;
-/// Soft artwork corners, shared by both theme renderers.
-const ART_RADIUS: f32 = 21.0;
+const ART: f32 = 98.0;
+const ART_COMPACT: f32 = 82.0;
+const ART_RADIUS: f32 = 18.0;
+const ART_RADIUS_COMPACT: f32 = 16.0;
+/// Soft GPU drop shadow under elevated artwork.
+const ART_SHADOW_RAMP: [(f32, f32); 3] = [(-2.0, 0.36), (7.0, 0.12), (16.0, 0.0)];
 /// The note on a cover-less tile.
 const TILE_ICON: f32 = 28.0;
 const GAP_ART: f32 = 16.0;
 // Text rows align by their capitals; the third row holds the LRC toggle.
-const TITLE_CAP: f32 = 18.0;
-const ARTIST_CAP: f32 = 52.0;
+const TITLE_CAP: f32 = 12.0;
+const ARTIST_CAP: f32 = 40.0;
 // The empty card's two rows, centred on the tile.
-const EMPTY_TITLE_CAP: f32 = 19.0;
-const EMPTY_HINT_CAP: f32 = 44.0;
+const EMPTY_TITLE_CAP: f32 = 26.0;
+const EMPTY_HINT_CAP: f32 = 52.0;
 
 /// The system font's vertical metrics per em (Segoe UI): where the capitals
 /// start inside a line box, so a row can be set by its cap top.
@@ -39,43 +43,30 @@ const FONT_ASCENT: f32 = 1.079;
 const FONT_LINE: f32 = 1.330;
 const FONT_CAP: f32 = 0.700;
 
-// The equalizer, top right in the album's colour.
-const EQ_BARS: usize = 4;
-const EQ_BAR_W: f32 = 4.0;
-const EQ_GAP: f32 = 2.0;
-const EQ_CY: f32 = 20.0;
-const EQ_LOW: f32 = 4.0;
-const EQ_HIGH: f32 = 13.0;
-/// Space kept between the text column and the equalizer.
-const GAP_EQ: f32 = 12.0;
+/// Full-width scrubber thickness (`ui.progress_bar` adds 2 under the pointer).
+const BAR_H: f32 = 5.5;
+/// Tabular timestamps sit directly underneath the scrubber.
+const TIME_GAP_Y: f32 = 6.0;
+const TIME_SLOT: f32 = 44.0;
 
-// The progress row: elapsed, the bar, time left.
-const ROW_CY: f32 = 134.0;
-/// Each time's slot: fits "−4:09"; an hour-long track widens both.
-const TIME_SLOT: f32 = 34.0;
-const TIME_GAP: f32 = 14.0;
-/// Bar thickness (`ui.progress_bar` adds 2 under the pointer).
-const BAR_H: f32 = 5.0;
-
-// The controls: bare glyphs on Classic's targets.
-const CONTROLS_CY: f32 = 182.0;
-const PLAY_HIT: f32 = 56.0;
-const SIDE_HIT: f32 = 48.0;
-const PAUSE_BAR_W: f32 = 8.0;
-const PAUSE_BAR_H: f32 = 36.0;
-const PAUSE_GAP: f32 = 7.0;
-const PAUSE_R: f32 = 1.5;
-const PLAY_W: f32 = 28.0;
-const PLAY_H: f32 = 36.0;
-/// A play triangle centred by its box looks left of centre (its weight is
-/// in its base): this nudge puts it where the eye expects.
+// Transport controls: frosted circular play/pause + clean skip glyphs.
+const CONTROLS_CY: f32 = 174.0;
+const PLAY_HIT: f32 = 48.0;
+const SIDE_HIT: f32 = 42.0;
+const PAUSE_BAR_W: f32 = 6.5;
+const PAUSE_BAR_H: f32 = 22.0;
+const PAUSE_GAP: f32 = 6.0;
+const PAUSE_R: f32 = 2.0;
+const PLAY_W: f32 = 19.0;
+const PLAY_H: f32 = 22.0;
+/// Optical nudge so a play triangle looks centred inside its circular plate.
 const PLAY_NUDGE: f32 = 1.5;
-const PLAY_ROUND: f32 = 2.5;
+const PLAY_ROUND: f32 = 2.0;
 /// Back / forward: two touching triangles.
-const SKIP_W: f32 = 32.0;
-const SKIP_H: f32 = 24.0;
-const SKIP_ROUND: f32 = 1.5;
-/// The disc under a control while the pointer is on it / presses it.
+const SKIP_W: f32 = 22.0;
+const SKIP_H: f32 = 16.0;
+const SKIP_ROUND: f32 = 1.4;
+/// Hover/press wash for side transport buttons.
 const HOVER_INK: f32 = 0.10;
 const PRESS_INK: f32 = 0.16;
 
@@ -97,7 +88,7 @@ pub(crate) fn player_rect(st: &AppState, area: Rect) -> Rect {
 
 /// The page's content height, or `None` for Classic's.
 pub fn height(st: &AppState) -> Option<f32> {
-    if !super::on(st.settings.theme) && st.media.is_none() {
+    if !super::on(st.settings.style) && st.media.is_none() {
         return None;
     }
     Some(if st.media.is_some() { classic::session_height(st) } else { H_EMPTY })
@@ -105,7 +96,7 @@ pub fn height(st: &AppState) -> Option<f32> {
 
 /// Draw the page in `area`. `false` = the Classic page draws.
 pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) -> bool {
-    if !super::on(st.settings.theme) && st.media.is_none() {
+    if !super::on(st.settings.style) && st.media.is_none() {
         return false;
     }
     // Classic's animation state (art spring, lyrics scroll, lyric clock): one
@@ -132,11 +123,12 @@ fn draw_session(ui: &mut Ui, st: &mut AppState, area: Rect, a: &mut Anim, fr: &F
     let snap = |v: f32| classic::snap(v, scale);
     let x0 = snap(area.x);
     let y0 = snap(area.y + classic::player_offset(st));
-    let lyrics=lyrics_rect(st,area);
-    let block = player_rect(st,Rect::new(x0,y0,area.w,area.h));
-    let compact=lyrics.is_some();
-    let art_size=if compact{84.0}else{ART};
-    let eq_right = block.right();
+    let lyrics = lyrics_rect(st, area);
+    let block = player_rect(st, area);
+    let compact = lyrics.is_some();
+    let art_size = if compact { ART_COMPACT } else { ART };
+    let art_radius = if compact { ART_RADIUS_COMPACT } else { ART_RADIUS };
+    let art_rect = Rect::new(x0, y0, art_size, art_size);
 
     let playing = m.is_playing();
     let tl = m.timeline;
@@ -145,7 +137,15 @@ fn draw_session(ui: &mut Ui, st: &mut AppState, area: Rect, a: &mut Anim, fr: &F
     let mut acts: Vec<MediaCmd> = Vec::new();
     let mut anim = a.track.moving();
 
-    // Album art, gently shrinking while paused (Classic's spring).
+    // Soft album-art ambient glow clipped strictly inside the Music body.
+    // Slightly inset and softened so it fades to zero before reaching the clip edges.
+    ui.c.clip(area);
+    let glow_alpha = if playing { 0.13 } else { 0.06 };
+    let glow_center = Point::new(art_rect.center().x + 12.0, art_rect.center().y + 10.0);
+    ui.c.fill_radial_glow(glow_center, art_size * 1.25, accent.mul_alpha(glow_alpha));
+    ui.c.unclip();
+
+    // Elevated album art, gently shrinking while paused.
     let art_target = if playing { 1.0 } else { classic::ART_PAUSED_SCALE };
     if a.art_scale <= 0.0 || fr.opening || st.power.saver {
         a.art_scale = art_target;
@@ -155,59 +155,73 @@ fn draw_session(ui: &mut Ui, st: &mut AppState, area: Rect, a: &mut Anim, fr: &F
     classic::follow(&mut a.art_scale, &mut a.art_vel, art_target, classic::ART_OMEGA, dt);
     let art_settled = classic::settle(&mut a.art_scale, &mut a.art_vel, art_target, 0.0005, 0.005);
     anim |= !art_settled;
-    a.track.paint_art(ui, now, Rect::new(x0, y0, art_size, art_size), |ui, art, r| draw_art(ui, art, r, a.art_scale, art_settled.then_some(scale)));
-
-    // Title, artist and LRC button, in a column that stops
-    // short of the equalizer.
-    let tx = snap(x0 + art_size + GAP_ART);
-    let tw = (eq_right - eq_width() - GAP_EQ - tx).max(0.0);
-    let lrc = Rect::new(tx,y0+if compact{68.0}else{80.0},44.0,24.0);
-    let toggle_lrc=m.music_source.is_some()&&classic::lrc_toggle(ui,st.settings.island_lyrics,!st.lyrics_popup_open,lrc);
-    let title_st=TextStyle::new(if compact{20.0}else{24.0}).weight(Weight::Semibold);
-    let artist_st=TextStyle::new(if compact{14.0}else{18.0}).color(palette::TEXT_DIM);
-    a.track.paint_words(ui, now, |ui, title, artist, dx| {
-        ui.c.text(title, row(tx + dx, tw, y0 + if compact{12.0}else{TITLE_CAP}, title_st.size), &title_st);
-        ui.c.text(artist, row(tx + dx, tw, y0 + if compact{40.0}else{ARTIST_CAP}, artist_st.size), &artist_st);
+    a.track.paint_art(ui, now, art_rect, |ui, art, r| {
+        draw_art(ui, art, r, art_radius, a.art_scale, art_settled.then_some(scale));
     });
 
-    // The progress row. The slots fit this track's longest time, so the bar
-    // holds still while the times count.
-    let row_cy = y0 + ROW_CY;
-    let times = TextStyle::new(12.0).weight(Weight::Medium).tabular().color(palette::TEXT_DIM);
-    let slot = if has_dur {
-        let longest = format!("\u{2212}{}", fmt_duration(tl.duration_s));
-        TIME_SLOT.max(ui.c.measure(&longest, &times, 400.0).0.ceil())
-    } else {
-        TIME_SLOT
-    };
-    let bar_x = snap(block.x + slot + TIME_GAP);
-    let bar = Rect::new(bar_x, snap(row_cy - BAR_H / 2.0), (snap(block.right() - slot - TIME_GAP) - bar_x).max(0.0), BAR_H);
-    let mut preview=None;
+    // Full-width metadata column (no equalizer bar inside the opened player).
+    let tx = snap(x0 + art_size + GAP_ART);
+    let tw = (block.right() - tx).max(0.0);
+    let title_st = TextStyle::new(if compact { 18.0 } else { 21.0 }).weight(Weight::Semibold).color(Color::white(0.97));
+    let artist_st = TextStyle::new(if compact { 13.5 } else { 15.5 }).color(Color::white(0.66));
+    let title_cap = y0 + if compact { 6.0 } else { TITLE_CAP };
+    let artist_cap = y0 + if compact { 30.0 } else { ARTIST_CAP };
+    a.track.paint_words(ui, now, |ui, title, artist, dx| {
+        ui.c.text(title, row(tx + dx, tw, title_cap, title_st.size), &title_st);
+        ui.c.text(artist, row(tx + dx, tw, artist_cap, artist_st.size), &artist_st);
+    });
+
+    // Action row aligned with the bottom of the artwork: capsule LRC pill + subtle source name.
+    let action_h = 22.0;
+    let action_y = snap(y0 + art_size - action_h);
+    let has_lrc = m.music_source.is_some();
+    let lrc = Rect::new(tx, action_y, 46.0, action_h);
+    let toggle_lrc = has_lrc && classic::lrc_toggle(ui, st.settings.island_lyrics, !st.lyrics_popup_open, accent, lrc);
+    if tw >= 130.0 {
+        let app_name = m.app_name.trim();
+        if !app_name.is_empty() {
+            let label_x = if has_lrc { lrc.right() + 10.0 } else { tx };
+            let label_w = (block.right() - label_x).max(0.0);
+            if label_w >= 40.0 {
+                let source_st = TextStyle::new(11.0).weight(Weight::Medium).color(Color::white(0.42));
+                ui.c.text(app_name, Rect::new(label_x, action_y, label_w, action_h), &source_st);
+            }
+        }
+    }
+
+    // Full-width Apple Music scrubber with tabular timestamps underneath.
+    let bar_y = snap(y0 + if compact { 108.0 } else { 118.0 });
+    let bar_x = (block.x * scale).ceil() / scale;
+    let bar_r = ((block.right() * scale).floor() / scale).max(bar_x);
+    let bar = Rect::new(bar_x, bar_y, bar_r - bar_x, BAR_H);
+    let mut preview = None;
     if has_dur {
-        let scrub = ui.progress_bar(wid("media_seek"), bar, tl.progress_at(now), palette::TEXT, m.can_seek);
+        let scrub = ui.progress_bar(wid("media_seek"), bar, tl.progress_at(now), Color::white(0.90), m.can_seek);
         if scrub.began {
-            // A drag starts: the player can get ready for the seek meanwhile.
             acts.push(MediaCmd::Prepare);
         }
         if let Some(f) = scrub.released {
             acts.push(MediaCmd::Seek(f as f64 * tl.duration_s));
         }
-        preview=scrub.held.or(scrub.released).map(|f|f as f64*tl.duration_s);
-        // While dragging, the times follow the pointer; the player only
-        // seeks on release.
-        let pos = scrub.held.or(scrub.released).map_or(pos, |f| f as f64 * tl.duration_s);
-        let remaining = (tl.duration_s.floor() - pos.floor()).max(0.0);
-        let cap = row_cy - FONT_CAP * times.size / 2.0;
-        ui.c.text(&fmt_duration(pos), row(block.x, slot, cap, times.size), &times);
-        ui.c.text(&format!("\u{2212}{}", fmt_duration(remaining)), row(block.right() - slot, slot, cap, times.size), &times.right());
+        let scrubbing = scrub.held.is_some();
+        preview = scrub.held.or(scrub.released).map(|f| f as f64 * tl.duration_s);
+        let disp_pos = preview.unwrap_or(pos);
+        let remaining = (tl.duration_s.floor() - disp_pos.floor()).max(0.0);
+        let time_col = Color::white(if scrubbing { 0.92 } else { 0.55 });
+        let times = TextStyle::new(11.0).weight(Weight::Medium).tabular().color(time_col);
+        let longest = format!("\u{2212}{}", fmt_duration(tl.duration_s));
+        let slot = TIME_SLOT.max(ui.c.measure(&longest, &times, 200.0).0.ceil());
+        let time_y = snap(bar.bottom() + TIME_GAP_Y);
+        ui.c.text(&fmt_duration(disp_pos), Rect::new(block.x, time_y, slot, 16.0), &times);
+        ui.c.text(&format!("\u{2212}{}", fmt_duration(remaining)), Rect::new(block.right() - slot, time_y, slot, 16.0), &times.right());
     } else {
         // Unknown length (streams, some browsers): a quiet, inert track.
-        ui.c.fill_rrect(bar, BAR_H / 2.0, palette::TRACK.mul_alpha(0.6));
+        ui.c.fill_rrect(bar, BAR_H / 2.0, Color::white(0.14));
     }
 
-    // The controls, centred under the player.
+    // Transport controls centred under the player column.
     let (cx, cy) = (block.x + block.w / 2.0, y0 + CONTROLS_CY);
-    let pitch = (block.w * 0.26).clamp(60.0,152.0);
+    let pitch = (block.w * 0.27).clamp(56.0, 96.0);
     if control(ui, wid("media_prev"), Point::new(cx - pitch, cy), SIDE_HIT, Glyph::Back, m.can_prev) {
         acts.push(MediaCmd::Prev);
     }
@@ -219,26 +233,28 @@ fn draw_session(ui: &mut Ui, st: &mut AppState, area: Rect, a: &mut Anim, fr: &F
         acts.push(MediaCmd::Next);
     }
 
-    // The equalizer dances only on the frames the page gets anyway while
-    // music plays (below).
-    let drifting = playing && has_dur;
-    let eq = match (playing, drifting) {
-        (true, true) => EqState::Dancing,
-        (true, false) => EqState::Still,
-        (false, _) => EqState::Paused,
-    };
-    equalizer(ui, eq_right, y0 + EQ_CY, accent, eq, now);
-
-    if let Some(col)=lyrics {
-        let lead=lumo_core::nowplaying::lyrics_lead_s(&m.app_id)+f64::from(st.settings.lyrics_offset_ms)/1000.0;
-        let seek=preview.map(|p|lumo_core::timeline::PendingSeek::new(p,now)).or(st.media_pending_seek);
-        let pos=a.clock.tick_with_seek(now,preview.unwrap_or(pos)+lead,playing&&has_dur,tl.rate,seek);
-        let ctx=classic::LyricsCtx{now,pos,seek,live:playing&&has_dur&&!st.power.saver,can_seek:m.can_seek,scale,track_key:&m.track_key,pronounce:st.settings.lyrics_pronunciation,word_by_word:st.settings.lyrics_word_by_word};
-        anim|=classic::draw_lyrics(ui,&st.lyrics,&mut st.ui,col,a,fr,&ctx,&mut acts).animating;
+    // Lyrics column sitting cleanly on the island surface (no container background or border).
+    if let Some(col) = lyrics {
+        let lead = lumo_core::nowplaying::lyrics_lead_s(&m.app_id) + f64::from(st.settings.lyrics_offset_ms) / 1000.0;
+        let seek = preview.map(|p| lumo_core::timeline::PendingSeek::new(p, now)).or(st.media_pending_seek);
+        let pos = a.clock.tick_with_seek(now, preview.unwrap_or(pos) + lead, playing && has_dur, tl.rate, seek);
+        let ctx = classic::LyricsCtx {
+            now,
+            pos,
+            seek,
+            live: playing && has_dur && !st.power.saver,
+            can_seek: m.can_seek,
+            scale,
+            track_key: &m.track_key,
+            pronounce: st.settings.lyrics_pronunciation,
+            word_by_word: st.settings.lyrics_word_by_word,
+        };
+        anim |= classic::draw_lyrics(ui, &st.lyrics, &mut st.ui, col.inset(4.0, 2.0), a, fr, &ctx, &mut acts).animating;
     }
 
-    // Full-rate frames only during finite artwork/track transitions; the
-    // visible progress bar and equalizer reuse the existing ambient frames.
+    // Full-rate frames only during finite artwork/track/lyric transitions;
+    // steady progress bar ticks reuse the existing ambient cadence.
+    let drifting = playing && has_dur;
     if anim {
         ui.request_anim();
     } else if drifting {
@@ -251,93 +267,57 @@ fn draw_session(ui: &mut Ui, st: &mut AppState, area: Rect, a: &mut Anim, fr: &F
     if toggle_lrc {
         classic::toggle_island_lyrics(st);
     }
-    // As Classic's page: Settings switches readings on and reloads the song.
 }
 
 fn draw_empty(ui: &mut Ui, area: Rect) {
     let scale = ui.c.scale().max(0.5);
     let (x0, y0) = (classic::snap(area.x, scale), classic::snap(area.y, scale));
-    tile(ui, Rect::new(x0, y0, ART, ART), ART_RADIUS, 1.0);
+    let art = Rect::new(x0, y0, ART, ART);
+    ui.c.rrect_shadow(art.offset(0.0, 3.0), ART_RADIUS, Color::black(0.65), &ART_SHADOW_RAMP);
+    tile(ui, art, ART_RADIUS, 1.0);
     let tx = classic::snap(x0 + ART + GAP_ART, scale);
     let tw = (area.right() - tx).max(0.0);
-    let title = TextStyle::value();
+    let title = TextStyle::new(18.0).weight(Weight::Semibold).color(Color::white(0.95));
     ui.c.text("Nothing playing", row(tx, tw, y0 + EMPTY_TITLE_CAP, title.size), &title);
-    let hint = TextStyle::body().color(palette::TEXT_DIM);
-    ui.c.text("Play music in Spotify, a browser or any media app", row(tx, tw, y0 + EMPTY_HINT_CAP, hint.size), &hint);
+    let hint = TextStyle::body().color(Color::white(0.55));
+    ui.c.text("Play music in Apple Music, Spotify, or a browser", row(tx, tw, y0 + EMPTY_HINT_CAP, hint.size), &hint);
 }
 
 fn row(x: f32, w: f32, cap_top: f32, size: f32) -> Rect {
     Rect::new(x, cap_top - (FONT_ASCENT - FONT_CAP) * size, w, FONT_LINE * size)
 }
 
-/// The cover (or a blank tile) scaled about its centre by `k`; on whole
-/// pixels when `px_scale` is given (i.e. at rest).
-fn draw_art(ui: &mut Ui, art: Option<&Image>, r: Rect, k: f32, px_scale: Option<f32>) {
+/// The cover (or a blank tile) scaled about its centre by `k`, with a soft
+/// drop shadow and crisp specular rim; snapped to whole pixels at rest.
+fn draw_art(ui: &mut Ui, art: Option<&Image>, r: Rect, base_radius: f32, k: f32, px_scale: Option<f32>) {
     let mut rr = Rect::from_center(r.center(), r.w * k, r.h * k);
     if let Some(s) = px_scale {
         let (x0, y0) = (classic::snap(rr.x, s), classic::snap(rr.y, s));
         rr = Rect::new(x0, y0, classic::snap(rr.right(), s) - x0, classic::snap(rr.bottom(), s) - y0);
     }
-    let radius = ART_RADIUS * k;
+    let radius = base_radius * k;
+    ui.c.rrect_shadow(rr.offset(0.0, 3.0), radius, Color::black(0.75 * k), &ART_SHADOW_RAMP);
     match art {
         Some(img) => {
             ui.c.image(img, rr, radius);
-            // Hairline so dark covers keep an edge on the black card.
-            ui.c.stroke_rrect(rr, radius, Color::white(0.08), 1.0);
+            // Crisp specular rim so dark covers separate cleanly from the island.
+            ui.c.stroke_rrect(rr, radius, Color::white(0.14), 1.0);
         }
         None => tile(ui, rr, radius, k),
     }
 }
 
-/// A blank tile with a note: no cover, or nothing playing.
+/// A frosted blank tile with a note: no cover, or nothing playing.
 fn tile(ui: &mut Ui, r: Rect, radius: f32, k: f32) {
-    ui.c.fill_rrect(r, radius, palette::SURFACE);
+    ui.c.fill_rrect(r, radius, Color::white(0.065));
+    ui.c.stroke_rrect(r, radius, Color::white(0.10), 1.0);
     let s = TILE_ICON * k;
-    ui.c.icon(Icon::Music, Rect::from_center(r.center(), s, s), palette::TEXT_FAINT);
+    ui.c.icon(Icon::Music, Rect::from_center(r.center(), s, s), Color::white(0.45));
 }
 
-fn eq_width() -> f32 {
-    EQ_BARS as f32 * EQ_BAR_W + (EQ_BARS - 1) as f32 * EQ_GAP
-}
-
-/// How the equalizer shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EqState {
-    /// Playing, on frames that come anyway: each bar at its own pace (the
-    /// collapsed equalizer's rhythm).
-    Dancing,
-    /// Playing with no frames coming (a stream with no length and no synced
-    /// lyrics): one still snapshot of the dance, so a stray frame (the
-    /// pointer moving) never jolts it.
-    Still,
-    /// Paused: low and dimmed, as Classic dims its player dot.
-    Paused,
-}
-
-/// A still dance: the bars' heights as a share of the range (the mockup's).
-const EQ_STILL: [f32; EQ_BARS] = [0.55, 1.0, 0.25, 0.8];
-/// The paused equalizer's opacity (Classic's paused player dot).
-const EQ_PAUSED_ALPHA: f32 = 0.45;
-
-/// Four bars ending at `right`.
-fn equalizer(ui: &mut Ui, right: f32, cy: f32, color: Color, eq: EqState, t: f64) {
-    let x0 = right - eq_width();
-    let color = if eq == EqState::Paused { color.mul_alpha(EQ_PAUSED_ALPHA) } else { color };
-    for i in 0..EQ_BARS {
-        let k = match eq {
-            EqState::Dancing => (0.5 + 0.5 * (t * (5.0 + i as f64 * 1.3) + i as f64 * 1.7).sin()) as f32,
-            EqState::Still => EQ_STILL[i],
-            EqState::Paused => 0.0,
-        };
-        let h = lerp(EQ_LOW, EQ_HIGH, k);
-        let x = x0 + i as f32 * (EQ_BAR_W + EQ_GAP);
-        ui.c.fill_rrect(Rect::new(x, cy - h / 2.0, EQ_BAR_W, h), EQ_BAR_W / 2.0, color);
-    }
-}
-
-/// The album's colour for the equalizer, lifted so a dark or dull cover still
-/// reads on the black card (HSL lightness at least 0.62, saturation at least
-/// 0.55, as the spec's mockup); a grey cover stays grey.
+/// The album's colour lifted so a dark or dull cover still reads clearly on
+/// dark surfaces (HSL lightness at least 0.62, saturation at least 0.55); a
+/// grey cover stays grey. Reused by the collapsed pill equalizer (`pill::media`).
 pub fn eq_color(c: Color) -> Color {
     let (h, s, l) = to_hsl(c);
     let s = if s < 0.08 { s } else { s.max(0.55) };
@@ -389,19 +369,37 @@ enum Glyph {
     Forward,
 }
 
-/// A transport control: a bare white glyph on Classic's target, a faint disc
-/// under the pointer. A disabled one is drawn inert and takes no input, as in
-/// Classic.
+/// Transport control: Play/Pause sits on a borderless circular button (dark
+/// plate with white glyph in Light mode, frosted plate in Dark mode); Previous
+/// and Next are bare glyphs with a faint circular hover/press plate.
 fn control(ui: &mut Ui, id: WidgetId, c: Point, hit: f32, g: Glyph, enabled: bool) -> bool {
+    let is_play = matches!(g, Glyph::Play | Glyph::Pause);
+    let light = ui.c.look().light;
     if !enabled {
+        if is_play {
+            let bg = if light { Color::rgba(0.11, 0.11, 0.13, 0.25) } else { Color::white(0.06) };
+            ui.c.fill_circle(c, hit / 2.0, bg);
+        }
         glyph(ui, g, c, palette::DISABLED);
         return false;
     }
     let resp = ui.button(id, Rect::from_center(c, hit, hit));
-    if resp.pressed || resp.hovered {
-        ui.c.fill_circle(c, hit / 2.0, Color::white(if resp.pressed { PRESS_INK } else { HOVER_INK }));
+    if is_play {
+        if light {
+            let a = if resp.pressed { 0.78 } else if resp.hovered { 0.96 } else { 0.88 };
+            ui.c.fill_circle(c, hit / 2.0, Color::rgba(0.11, 0.11, 0.13, a));
+            glyph(ui, g, c, palette::ON_ACCENT);
+        } else {
+            let bg = if resp.pressed { 0.28 } else if resp.hovered { 0.22 } else { 0.14 };
+            ui.c.fill_circle(c, hit / 2.0, Color::white(bg));
+            glyph(ui, g, c, if resp.pressed { palette::TEXT.mul_alpha(0.82) } else { palette::TEXT });
+        }
+    } else {
+        if resp.pressed || resp.hovered {
+            ui.c.fill_circle(c, hit / 2.0, Color::white(if resp.pressed { PRESS_INK } else { HOVER_INK }));
+        }
+        glyph(ui, g, c, if resp.pressed { palette::TEXT.mul_alpha(0.82) } else { palette::TEXT });
     }
-    glyph(ui, g, c, if resp.pressed { palette::TEXT.mul_alpha(0.8) } else { palette::TEXT });
     resp.clicked
 }
 

@@ -2,7 +2,7 @@
 
 use crate::events::WM_APP_TRAY;
 
-use lumo_core::settings::{IdleStyle, Theme};
+use lumo_core::settings::{Effect, IdleStyle, Style, Theme};
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -53,7 +53,9 @@ impl Tray {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuCmd {
     ToggleIdleStyle(IdleStyle),
+    SetStyle(Style),
     SetTheme(Theme),
+    SetEffect(Effect),
     ToggleClipboard,
     ToggleSystemHistory,
     ToggleLyrics,

@@ -98,4 +98,20 @@ pub enum Command {
     /// Show over games: ask Windows once for the right to read frames.
     AllowFps,
     Phone(PhoneCmd),
+    /// Refresh AI usage snapshots (None = all enabled providers).
+    AiUsageRefresh { provider: Option<lumo_core::aiusage::Provider> },
+    /// Hide an AI usage window's notices for its current reset cycle.
+    AiUsageHide { window: lumo_core::aiusage::WindowId },
+    /// Snooze AI usage alerts until Unix seconds (None = resume).
+    AiUsageSnooze { until: Option<i64> },
+    /// Open a provider's local folder in Explorer.
+    AiUsageOpenFolder(lumo_core::aiusage::Provider),
+    /// Toggle an individual AI provider on/off (persisted via SaveSettings).
+    AiUsageSetProvider { provider: lumo_core::aiusage::Provider, enabled: bool },
+    /// Open Settings window directly to the AI usage section.
+    AiUsageSettings,
+    /// Parse pasted `/usage` output from clipboard into AI usage state.
+    AiUsagePaste(Option<lumo_core::aiusage::Provider>),
+    /// Show a sample AI usage threshold notice on the closed island.
+    TestAiUsageNotice,
 }

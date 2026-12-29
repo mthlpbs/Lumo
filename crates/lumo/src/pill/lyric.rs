@@ -115,16 +115,32 @@ pub fn sings(st: &AppState) -> bool {
     followed(st).is_some()
 }
 
-/// Whether the pill sings this song with readings under its lines (two
-/// rows): it sings, readings are on, and some line has one. For the whole
-/// song, as [`sings`] is.
+/// Whether the pill sings the current line with a reading under it (two
+/// rows): it sings, readings are on, no title peek is showing, and the
+/// current line (or a pronounced line fading out) has a reading.
 pub fn reads(st: &AppState) -> bool {
-    readings_enabled(st) && sings(st) && st.lyrics.ruby.iter().any(|p| p.iter().any(|r| !r.roman.is_empty()))
+    if !readings_enabled(st) || !sings(st) || st.now < st.ui.peek_until {
+        return false;
+    }
+    with_state(|s| {
+        let pick = s.follow.update(st)?;
+        let i = pick.line?;
+        if reading_at(st, i).is_some() {
+            return Some(true);
+        }
+        let sh = s.shown.as_ref()?;
+        let fading_out = sh.generation == s.follow.generation
+            && (st.now - sh.since) / FADE_S < 1.0
+            && sh.leaving.as_ref().is_some_and(|(_, r, _)| r.is_some());
+        Some(fading_out)
+    })
+    .flatten()
+    .unwrap_or(false)
 }
 
 /// Pill's compact music stays one row tall. Classic can use a second row.
 fn readings_enabled(st: &AppState) -> bool {
-    st.settings.lyrics_pronunciation && !super::on(st.settings.theme)
+    st.settings.lyrics_pronunciation && !super::on(st.settings.style)
 }
 
 /// The lyrics the pill follows for the song playing now (see [`sings`]).
@@ -854,16 +870,26 @@ mod tests {
     #[test]
     fn a_song_with_readings_sings_them_under_its_lines() {
         let mut st = song_ja();
+        report(&mut st, 100.0, 12.0, true);
         assert!(reads(&st));
         assert_eq!(reading_at(&st, 0).as_deref(), Some("kami no fune yo"));
         // The English line needs none: it sits in the middle on its own.
         assert_eq!(reading_at(&st, 1), None);
         assert_eq!(reading_at(&st, 2).as_deref(), Some("hikari wo mitsukeru"));
+        // Advancing onto the English line collapses back to one row.
+        report(&mut st, 104.0, 15.0, true);
+        assert!(!reads(&st), "English line without reading must stay one row tall");
+        report(&mut st, 108.0, 19.0, true);
+        assert!(reads(&st), "pronounced line expands to two rows");
+        // During a title peek, keep one row.
+        st.ui.peek_until = 110.0;
+        assert!(!reads(&st));
+        st.ui.peek_until = 0.0;
         let classic_sig = reading_sig(&st, 0);
-        st.settings.theme = lumo_core::settings::Theme::Pill;
+        st.settings.style = lumo_core::settings::Style::Pill;
         assert!(!reads(&st));assert!(reading_at(&st, 0).is_none());
         assert_ne!(reading_sig(&st, 0), classic_sig, "switching themes invalidates the cached reading");
-        st.settings.theme = lumo_core::settings::Theme::Classic;
+        st.settings.style = lumo_core::settings::Style::Classic;
         assert_eq!(reading_at(&st, 0).as_deref(), Some("kami no fune yo"));
         // Readings switched off: one row, the lines as they are written.
         st.settings.lyrics_pronunciation = false;
@@ -871,8 +897,11 @@ mod tests {
         assert_eq!(reading_at(&st, 0), None);
         assert_ne!(reading_sig(&st, 0), reading_sig(&song_ja(), 0));
         // A song with nothing to read, or one the pill doesn't sing.
-        assert!(!reads(&song(SONG)));
+        let mut plain = song(SONG);
+        report(&mut plain, 100.0, 12.0, true);
+        assert!(!reads(&plain));
         let mut st = song_ja();
+        report(&mut st, 100.0, 12.0, true);
         st.settings.lyrics = false;
         assert!(!reads(&st));
     }

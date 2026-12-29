@@ -39,7 +39,7 @@ pub fn header_rect(body: Rect) -> Rect {
 /// Draw the header and `page` inside the card `body` the Pill way.
 /// `false` = `pages::draw_expanded` draws it as Classic does.
 pub fn draw(ui: &mut Ui, st: &mut AppState, body: Rect, page: PageKind, transition: Option<PageTransition>) -> bool {
-    if !super::on(st.settings.theme) {
+    if !super::on(st.settings.style) {
         return false;
     }
     let tr = transition.filter(|tr| tr.t < 1.0 && tr.from != page);
@@ -100,16 +100,16 @@ fn corner_inset(body: Rect, radius: f32, y0: f32, y1: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::activities::{self, Mode};
-    use lumo_core::settings::{Settings, Theme};
+    use lumo_core::settings::{Settings, Style};
     use lumo_core::store::Store;
 
-    fn state(theme: Theme) -> AppState {
-        AppState::new(Settings { theme, ..Settings::default() }, Store::default())
+    fn state(style: Style) -> AppState {
+        AppState::new(Settings { style, ..Settings::default() }, Store::default())
     }
 
     #[test]
     fn the_card_fits_its_page_with_every_corner_round() {
-        let st = state(Theme::Pill);
+        let st = state(Style::Pill);
         for p in PageKind::ALL {
             let g = activities::geom(&Mode::Expanded(p), &st);
             // The window is laid out for the tallest page with Classic's sum.

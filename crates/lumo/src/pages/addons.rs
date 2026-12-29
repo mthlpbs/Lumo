@@ -21,22 +21,40 @@ fn toggle(st: &mut AppState, id: &str) {
 
 pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     let width = (area.w - GAP) / 2.0;
-    // Two equal columns; each whole feature is a click target.
+    // Two equal columns; each whole feature is a click target except AI usage
+    // (which mirrors Eye protector: card opens Settings, switch toggles on/off).
     for (i, addon) in ALL.iter().enumerate() {
         let cell = Rect::new(area.x + (i % 2) as f32 * (width + GAP), area.y + (i / 2) as f32 * (HEIGHT + GAP), width, HEIGHT);
-        let id = wid(if addon.id == "script" { "addons.script" } else { "addons.clipboard" });
-        let response = ui.button(id, cell);
-        if response.clicked { toggle(st, addon.id); }
-        if response.hovered || response.pressed {
-            ui.c.fill_rrect(cell, 9.0, Color::white(if response.pressed { 0.10 } else { 0.06 }));
+        let switch = Rect::new(cell.right() - INSET - 30.0, cell.y + 7.0, 30.0, 18.0);
+        if addon.id == "ai_usage" {
+            let open = ui.button(wid("addons.ai_usage.settings"), cell);
+            let tog = ui.button(wid("addons.ai_usage"), switch.inset(-6.0, -6.0));
+            if tog.clicked {
+                toggle(st, addon.id);
+            } else if open.clicked {
+                st.cmd(Command::AiUsageSettings);
+            }
+            if open.hovered || tog.hovered || open.pressed || tog.pressed {
+                ui.c.fill_rrect(cell, 9.0, Color::white(if open.pressed || tog.pressed { 0.10 } else { 0.06 }));
+            }
+        } else {
+            let id = wid(match addon.id {
+                "script" => "addons.script",
+                "clipboard" => "addons.clipboard",
+                _ => "addons.other",
+            });
+            let response = ui.button(id, cell);
+            if response.clicked { toggle(st, addon.id); }
+            if response.hovered || response.pressed {
+                ui.c.fill_rrect(cell, 9.0, Color::white(if response.pressed { 0.10 } else { 0.06 }));
+            }
         }
         let title = Rect::new(cell.x + INSET, cell.y + 4.0, cell.w - 2.0 * INSET - 42.0, 24.0);
-        let switch = Rect::new(cell.right() - INSET - 30.0, cell.y + 7.0, 30.0, 18.0);
         ui.c.text(addon.title, title, &TextStyle::body());
         super::settings::draw_switch(ui.c, switch, st.settings.addon_on(addon.id), st.accent);
         ui.c.text(addon.blurb, Rect::new(cell.x + INSET, cell.y + 30.0, cell.w - 2.0 * INSET, 30.0), &TextStyle::footnote().color(palette::TEXT_DIM).wrap().top());
     }
-    let cell=Rect::new(area.x,area.y+HEIGHT+GAP,width,HEIGHT);
+    let cell = Rect::new(area.x + width + GAP, area.y + HEIGHT + GAP, width, HEIGHT);
     let switch=Rect::new(cell.right()-INSET-30.,cell.y+7.,30.,18.);
     let open=ui.button(wid("addons.eye.settings"),cell);
     let toggle=ui.button(wid("addons.eye.toggle"),switch.inset(-6.,-6.));
@@ -51,6 +69,7 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     super::settings::draw_switch(ui.c,switch,st.settings.eyes.enabled,st.accent);
     ui.c.text("Breaks and sounds  ›",Rect::new(cell.x+INSET,cell.y+30.,width-16.,30.),&TextStyle::footnote().color(palette::TEXT_DIM).top());
     ui.c.fill_rect(Rect::new(area.center().x - 0.5, area.y + 8.0, 1.0, HEIGHT - 16.0), palette::BORDER);
+    ui.c.fill_rect(Rect::new(area.center().x - 0.5, area.y + HEIGHT + GAP + 8.0, 1.0, HEIGHT - 16.0), palette::BORDER);
 }
 
 #[cfg(test)]

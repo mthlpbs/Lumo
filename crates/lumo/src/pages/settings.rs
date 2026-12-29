@@ -11,14 +11,15 @@ use crate::pill::status;
 use crate::state::AppState;
 use crate::ui::{wid, wid_n, PillStyle, Ui, PILL_SMALL};
 use lumo_core::geom::{palette, Color, Point, Rect};
-use lumo_core::settings::{IdleStyle, Theme};
+use lumo_core::settings::{Effect, IdleStyle, Style, Theme};
 
 /// Pickers, switches and choices, followed by the update row when available.
 const MUSIC_FOLDER_Y: f32 = SWITCHES_Y + ROWS as f32 * ROW_H;
 const MUSIC_FOLDER_H: f32 = 72.0;
 const LABELS_Y: f32 = 0.0;
 const PICKERS_Y: f32 = 18.0;
-const SWITCHES_Y: f32 = 52.0;
+const THEME_ROW_Y: f32 = 54.0;
+const SWITCHES_Y: f32 = 116.0;
 const ROW_H: f32 = 26.0;
 const COL_GAP: f32 = 24.0;
 /// A row's hover wash reaches this far past its text and switch.
@@ -41,8 +42,12 @@ const SWITCH_W: f32 = 30.0;
 const SWITCH_H: f32 = 18.0;
 const KNOB_INSET: f32 = 2.0;
 
-const THEMES: [(Theme, &str); 2] = [(Theme::Classic, "Classic"), (Theme::Pill, "Pill")];
-
+const STYLES: [(Style, &str); 2] = [(Style::Classic, "Classic"), (Style::Pill, "Pill")];
+const THEMES: [(Theme, &str); 3] = [
+    (Theme::Dark, "Dark"),
+    (Theme::Light, "Light"),
+    (Theme::Auto, "Auto"),
+];
 fn idle_name(s: IdleStyle, eyes: &'static str) -> &'static str {
     match s {
         IdleStyle::Clock => "Clock",
@@ -100,31 +105,29 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
     let label_st = TextStyle::caption().weight(Weight::Semibold).color(palette::TEXT_FAINT);
 
     // Pickers.
-    let theme_names: Vec<&str> = THEMES.iter().map(|t| t.1).collect();
-    let theme_sel = THEMES.iter().position(|t| t.0 == st.settings.theme).unwrap_or(0);
-    let looks = status::looks(st.settings.theme);
+    let style_names: Vec<&str> = STYLES.iter().map(|t| t.1).collect();
+    let style_sel = STYLES.iter().position(|t| t.0 == st.settings.style).unwrap_or(0);
+    let looks = status::looks(st.settings.style);
     let eyes = "Eyes";
     let look_names: Vec<&str> = looks.iter().map(|s| idle_name(*s, eyes)).collect();
-    let look_sel = looks.iter().position(|s| *s == status::shown(st.settings.theme, st.settings.idle_style)).unwrap_or(0);
+    let look_sel = looks.iter().position(|s| *s == status::shown(st.settings.style, st.settings.idle_style)).unwrap_or(0);
     // Side by side under their labels when both fit their columns, each
-    // closed up only as far as it needs; else a row each. Whether they fit is
-    // side exactly where they always did (at a narrow island picking Pill,
-    // with its fifth look, can stack them).
-    let theme_pad = pad_to_fit(ui, &theme_names, col_w);
-    let side_by_side = theme_pad >= SEG_PAD_MIN && pad_to_fit(ui, &look_names, col_w) >= SEG_PAD_MIN;
-    let (theme_pick, look_pick) = if side_by_side {
-        ui.c.text("THEME", Rect::new(cols[0], area.y + LABELS_Y, col_w, 14.0), &label_st);
+    // closed up only as far as it needs; else a row each.
+    let style_pad = pad_to_fit(ui, &style_names, col_w);
+    let side_by_side = style_pad >= SEG_PAD_MIN && pad_to_fit(ui, &look_names, col_w) >= SEG_PAD_MIN;
+    let (style_pick, look_pick) = if side_by_side {
+        ui.c.text("STYLE", Rect::new(cols[0], area.y + LABELS_Y, col_w, 14.0), &label_st);
         ui.c.text("IDLE LOOK", Rect::new(cols[1], area.y + LABELS_Y, col_w, 14.0), &label_st);
         let y = area.y + PICKERS_Y;
         let look_pad = pad_to_fit(ui, &look_names, col_w);
         (
-            picker_padded(ui, "settings.theme", cols[0], y, PILL_SMALL, &theme_names, theme_sel, theme_pad),
+            picker_padded(ui, "settings.style", cols[0], y, PILL_SMALL, &style_names, style_sel, style_pad),
             picker_padded(ui, "settings.idle", cols[1], y, PILL_SMALL, &look_names, look_sel, look_pad),
         )
     } else {
         // A row each, the labels in a column of their own and both pickers
         // starting after it.
-        let labels = ["THEME", "IDLE LOOK"];
+        let labels = ["STYLE", "IDLE LOOK"];
         let label_w = labels.iter().map(|l| ui.c.measure(l, &label_st, 300.0).0.ceil()).fold(0.0f32, f32::max);
         let x = area.x + label_w + STACK_GAP;
         let pick = |ui: &mut Ui, i: usize, id: &str, names: &[&str], sel: usize| {
@@ -133,14 +136,40 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
             let pad = pad_to_fit(ui, names, row.right() - x).max(0.0);
             picker_padded(ui, id, x, row.center().y - ROW_PICKER_H / 2.0, ROW_PICKER_H, names, sel, pad)
         };
-        (pick(ui, 0, "settings.theme", &theme_names, theme_sel), pick(ui, 1, "settings.idle", &look_names, look_sel))
+        (pick(ui, 0, "settings.style", &style_names, style_sel), pick(ui, 1, "settings.idle", &look_names, look_sel))
     };
-    if let Some(i) = theme_pick {
-        st.settings.theme = THEMES[i].0;
+    if let Some(i) = style_pick {
+        st.settings.style = STYLES[i].0;
         st.cmd(Command::SaveSettings);
     }
     if let Some(i) = look_pick {
         st.settings.idle_style = looks[i];
+        st.cmd(Command::SaveSettings);
+    }
+
+    // Use full rows so all material names fit on narrow islands.
+    let theme_names: Vec<&str> = THEMES.iter().map(|t| t.1).collect();
+    let theme_sel = THEMES.iter().position(|t| t.0 == st.settings.theme).unwrap_or(0);
+    let effect_names = Effect::ALL.map(Effect::label);
+    let effect_sel = Effect::ALL.iter().position(|&e| e == st.settings.effect).unwrap_or(0);
+    let row2 = Rect::new(area.x, area.y + THEME_ROW_Y, area.w, ROW_H);
+
+    let t_label_w = ui.c.measure("THEME", &label_st, 120.0).0.ceil() + 2.0;
+    ui.c.text("THEME", Rect::new(cols[0], row2.y, t_label_w, row2.h), &label_st);
+    let tx = cols[0] + t_label_w + 8.0;
+    let t_pad = pad_to_fit(ui, &theme_names, (row2.right() - tx).max(0.0)).max(2.0);
+    if let Some(i) = picker_padded(ui, "settings.material", tx, row2.center().y - ROW_PICKER_H / 2.0, ROW_PICKER_H, &theme_names, theme_sel, t_pad) {
+        st.settings.theme = THEMES[i].0;
+        st.cmd(Command::SaveSettings);
+    }
+    let row2 = Rect::new(area.x, row2.y + 28.0, area.w, ROW_H);
+    let mid = area.x;
+    let e_label_w = ui.c.measure("EFFECT", &label_st, 120.0).0.ceil() + 2.0;
+    ui.c.text("EFFECT", Rect::new(mid, row2.y, e_label_w, row2.h), &label_st);
+    let ex = mid + e_label_w + 8.0;
+    let e_pad = pad_to_fit(ui, &effect_names, (row2.right() - ex).max(0.0)).max(2.0);
+    if let Some(i) = picker_padded(ui, "settings.effect", ex, row2.center().y - ROW_PICKER_H / 2.0, ROW_PICKER_H, &effect_names, effect_sel, e_pad) {
+        st.settings.effect = Effect::ALL[i];
         st.cmd(Command::SaveSettings);
     }
 

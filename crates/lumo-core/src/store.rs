@@ -45,6 +45,8 @@ pub struct Store {
     pub last_page: String,
     /// The Script page's script and its pace.
     pub script: crate::script::Script,
+    /// AI usage snapshots, bounded history, and alert state.
+    pub ai_usage: crate::aiusage::PersistedState,
 }
 
 impl Default for Store {
@@ -58,6 +60,7 @@ impl Default for Store {
             focus_minutes: BTreeMap::new(),
             last_page: String::new(),
             script: crate::script::Script::default(),
+            ai_usage: crate::aiusage::PersistedState::default(),
         }
     }
 }

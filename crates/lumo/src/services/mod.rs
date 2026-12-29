@@ -2,6 +2,7 @@
 //! [`EventSink`]; a failing service is logged and skipped, never fatal.
 
 pub mod addons;
+pub mod aiusage;
 pub mod applemusic;
 pub mod applemusic_ui;
 pub mod audio;
@@ -24,6 +25,7 @@ pub mod sound;
 pub mod sysmon;
 pub mod update;
 pub mod usage_cleanup;
+pub mod visualizer;
 
 use crate::commands::MediaCmd;
 use crate::events::EventSink;

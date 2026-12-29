@@ -9,15 +9,33 @@ use std::collections::BTreeMap;
 pub enum ClockFont { #[default] System, Rounded, Mono, Serif }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ClockColor { #[default] White, WindowsAccent, Blue, Mint, Rose, Gold }
+pub enum ClockColor {
+    #[default]
+    #[serde(alias = "windows_accent")]
+    White,
+    Blue,
+    Mint,
+    Rose,
+    Gold,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FocusLightColor { #[default] WindowsAccent, Blue, Mint, Rose, Gold, Violet }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum ClosedView { #[default] Time, Performance, Network }
+pub enum ClosedView { #[default] Time, Performance, Network, Ai }
 impl ClosedView {
-    pub fn step(self,forward:bool)->Self{let all=[Self::Time,Self::Performance,Self::Network];let i=all.iter().position(|x|*x==self).unwrap();all[(i+if forward{1}else{2})%3]}
+    pub fn step(self,forward:bool)->Self{self.step_with_ai(forward,false)}
+    pub fn step_with_ai(self,forward:bool,show_ai:bool)->Self{
+        let all: &[Self] = if show_ai {
+            &[Self::Time, Self::Performance, Self::Network, Self::Ai]
+        } else {
+            &[Self::Time, Self::Performance, Self::Network]
+        };
+        let n = all.len();
+        let i = all.iter().position(|x|*x==self).unwrap_or(0);
+        all[(i + if forward { 1 } else { n - 1 }) % n]
+    }
     pub fn monitors(self)->bool{matches!(self,Self::Performance|Self::Network)}
 }
 
@@ -33,22 +51,99 @@ pub enum IdleStyle {
     /// Nothing visible until the cursor reaches the top edge.
     Hidden,
     /// A wider pill like a status bar: the date and time, the volume and
-    /// the battery (the Pill theme; the other themes show the clock).
+    /// the battery (the Pill style; the other styles show the clock).
     Status,
 }
 
-/// How the island looks. Pages and live activities work the same in every theme.
+/// Shape and layout of the island. Pages and live activities work the same in every style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Theme {
-    /// The plain black island.
+pub enum Style {
+    /// The island attached flush to the top screen edge.
     #[default]
     #[serde(alias = "oyen", alias = "glass")]
     Classic,
-    /// Pill: the island floats a little below the top edge as a black
-    /// capsule, with its own layouts: the time and battery at rest, the song
-    /// while music plays, a rounded card when it opens.
+    /// Pill: the island floats a little below the top edge as a capsule,
+    /// with its own layouts: the time and battery at rest, the song while
+    /// music plays, a rounded card when it opens.
     Pill,
+}
+
+/// Color scheme of the island, independent of [`Style`] and [`Effect`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    Auto,
+}
+
+/// Surface material / backdrop effect of the island, independent of [`Style`]
+/// and [`Theme`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    /// Solid pure surface (#000000 in Dark, #F4F4F6 in Light), no blur or border.
+    #[default]
+    #[serde(alias = "pure", alias = "pure_black")]
+    Default,
+    /// Windows 11 Mica wallpaper-tinted material.
+    Mica,
+    /// macOS-style translucent frosted glass with subtle light rim and sheen.
+    #[serde(alias = "glass", alias = "acrylic")]
+    Glassmorphism,
+    LiquidCrystal,
+}
+
+impl Effect {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Mica, Self::Glassmorphism, Self::LiquidCrystal];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Mica => "Mica",
+            Self::Glassmorphism => "Glassmorphism",
+            Self::LiquidCrystal => "Liquid Crystal",
+        }
+    }
+}
+
+/// Legacy + current values accepted under `"theme"` when reading settings.json.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RawTheme {
+    Dark,
+    Light,
+    Auto,
+    // Retired/legacy values migrated safely to (Theme, Effect):
+    PureBlack,
+    Mica,
+    Glassmorphism,
+    Acrylic,
+    Classic,
+    Pill,
+    Oyen,
+    Glass,
+}
+
+fn resolve_style_theme_effect(
+    style: Option<Style>,
+    raw_theme: Option<RawTheme>,
+    effect: Option<Effect>,
+) -> (Style, Theme, Effect) {
+    match (style, raw_theme, effect) {
+        (s, Some(RawTheme::Dark), e) => (s.unwrap_or_default(), Theme::Dark, e.unwrap_or_default()),
+        (s, Some(RawTheme::Light), e) => (s.unwrap_or_default(), Theme::Light, e.unwrap_or_default()),
+        (s, Some(RawTheme::Auto), e) => (s.unwrap_or_default(), Theme::Auto, e.unwrap_or_default()),
+        (s, Some(RawTheme::Mica), e) => (s.unwrap_or_default(), Theme::Dark, e.unwrap_or(Effect::Mica)),
+        (s, Some(RawTheme::Glassmorphism), e) => (s.unwrap_or_default(), Theme::Dark, e.unwrap_or(Effect::Glassmorphism)),
+        (None, Some(RawTheme::Pill), e) => (Style::Pill, Theme::Dark, e.unwrap_or_default()),
+        (s, Some(RawTheme::PureBlack | RawTheme::Acrylic | RawTheme::Classic | RawTheme::Pill | RawTheme::Oyen | RawTheme::Glass), e) => {
+            (s.unwrap_or_default(), Theme::Dark, e.unwrap_or_default())
+        }
+        (s, None, e) => (s.unwrap_or_default(), Theme::Dark, e.unwrap_or_default()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,7 +155,7 @@ pub enum MonitorChoice {
 }
 
 /// Bumped when defaults change in a way existing files should pick up.
-pub const SETTINGS_VERSION: u32 = 10;
+pub const SETTINGS_VERSION: u32 = 12;
 
 fn version_zero() -> u32 {
     0
@@ -71,6 +166,78 @@ fn version_zero() -> u32 {
 pub enum MaximizedRule {
     Show,
     Hide,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderSettings {
+    pub enabled: bool,
+    pub notify: bool,
+    /// Claude Code only: optional live read preference (off by default).
+    pub live: bool,
+}
+
+impl Default for ProviderSettings {
+    fn default() -> Self {
+        Self { enabled: true, notify: true, live: false }
+    }
+}
+
+/// Per-provider settings keyed by `Provider::id()`. Unknown provider IDs from
+/// newer Lumo versions are preserved intact across load/save cycles.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderSettingsMap(pub BTreeMap<String, ProviderSettings>);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiUsageSettings {
+    pub enabled: bool,
+    pub providers: ProviderSettingsMap,
+    pub thresholds: Vec<u8>,
+    pub runout_lead_minutes: u16,
+    pub notify_reset: bool,
+    pub reset_soon_lead_minutes: u16,
+    pub chime: bool,
+    pub compact_view: bool,
+    pub snooze_until: Option<i64>,
+}
+
+impl Default for AiUsageSettings {
+    fn default() -> Self {
+        let mut map = BTreeMap::new();
+        for p in crate::aiusage::Provider::ALL {
+            map.insert(p.id().to_string(), ProviderSettings::default());
+        }
+        Self {
+            enabled: false,
+            providers: ProviderSettingsMap(map),
+            thresholds: vec![75, 90],
+            runout_lead_minutes: 20,
+            notify_reset: true,
+            reset_soon_lead_minutes: 10,
+            chime: false,
+            compact_view: false,
+            snooze_until: None,
+        }
+    }
+}
+
+impl AiUsageSettings {
+    pub fn provider(&self, p: crate::aiusage::Provider) -> ProviderSettings {
+        self.providers.0.get(p.id()).cloned().unwrap_or_default()
+    }
+
+    pub fn set_provider(&mut self, p: crate::aiusage::Provider, ps: ProviderSettings) {
+        self.providers.0.insert(p.id().to_string(), ps);
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = crate::aiusage::Provider> + '_ {
+        crate::aiusage::Provider::ALL
+            .iter()
+            .copied()
+            .filter(|&p| self.enabled && self.provider(p).enabled)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,14 +260,76 @@ impl Default for EyeSettings {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
+macro_rules! define_settings {
+    (
+        $(
+            $(#[$meta:meta])*
+            pub $field:ident : $ty:ty,
+        )*
+    ) => {
+        #[derive(Clone, Debug, PartialEq, Serialize)]
+        pub struct Settings {
+            pub style: Style,
+            pub theme: Theme,
+            pub effect: Effect,
+            $(
+                $(#[$meta])*
+                pub $field: $ty,
+            )*
+        }
+
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct SettingsWire {
+            style: Option<Style>,
+            theme: Option<RawTheme>,
+            effect: Option<Effect>,
+            $(
+                $(#[$meta])*
+                $field: $ty,
+            )*
+        }
+
+        impl Default for SettingsWire {
+            fn default() -> Self {
+                let d = Settings::default();
+                Self {
+                    style: None,
+                    theme: None,
+                    effect: None,
+                    $(
+                        $field: d.$field,
+                    )*
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Settings {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let wire = SettingsWire::deserialize(deserializer)?;
+                let (style, theme, effect) = resolve_style_theme_effect(wire.style, wire.theme, wire.effect);
+                Ok(Self {
+                    style,
+                    theme,
+                    effect,
+                    $(
+                        $field: wire.$field,
+                    )*
+                })
+            }
+        }
+    };
+}
+
+define_settings! {
     pub eyes: EyeSettings,
+    pub ai_usage: AiUsageSettings,
     /// Missing in files written before versioning (treated as 0).
     #[serde(default = "version_zero")]
     pub settings_version: u32,
-    pub theme: Theme,
     pub idle_style: IdleStyle,
     pub use_24h: bool,
     pub clock_font: ClockFont,
@@ -129,6 +358,8 @@ pub struct Settings {
     pub step_aside: bool,
     pub monitor: MonitorChoice,
     pub show_media_activity: bool,
+    /// Animate the equalizer bars with the playing system audio (WASAPI loopback).
+    pub music_visualizer: bool,
     pub lyrics: bool,
     /// Show the inline lyrics column in expanded Music.
     pub music_lyrics: bool,
@@ -136,6 +367,8 @@ pub struct Settings {
     pub music_scroll_tracks: bool,
     /// Only the closed island; the Music page still shows lyrics.
     pub island_lyrics: bool,
+    /// Show the album art thumbnail on the closed island while lyrics are shown.
+    pub island_lyrics_art: bool,
     /// Show the pop-out lyrics button when the current song has lyrics.
     pub lyrics_popup_button: bool,
     /// Last manually resized lyrics window size, in DIPs.
@@ -199,7 +432,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             settings_version: SETTINGS_VERSION,
-            theme: Theme::Classic,
+            style: Style::Classic,
+            theme: Theme::Dark,
+            effect: Effect::Default,
             idle_style: IdleStyle::Clock,
             use_24h: true,
             clock_font: ClockFont::default(),
@@ -215,10 +450,12 @@ impl Default for Settings {
             step_aside: false,
             monitor: MonitorChoice::Primary,
             show_media_activity: true,
+            music_visualizer: true,
             lyrics: true,
             music_lyrics: true,
             music_scroll_tracks: true,
             island_lyrics: true,
+            island_lyrics_art: true,
             lyrics_popup_button: true,
             lyrics_popup_width: 430.0,
             lyrics_popup_height: 640.0,
@@ -240,6 +477,7 @@ impl Default for Settings {
             start_page: "media".into(),
             remember_page: true,
             eyes: EyeSettings::default(),
+            ai_usage: AiUsageSettings::default(),
             pomodoro: PomodoroConfig::default(),
             system_history: false,
             addons: BTreeMap::new(),
@@ -290,10 +528,13 @@ impl Settings {
     }
 
     /// Is the add-on `id` switched on?
-    /// Clipboard history's switch is `clipboard_history`, which the tray flips too.
+    /// Clipboard history and AI usage keep their master switches on typed fields.
     pub fn addon_on(&self, id: &str) -> bool {
         if id == crate::addons::CLIPBOARD_HISTORY.id {
             return self.clipboard_history;
+        }
+        if id == crate::addons::AI_USAGE.id {
+            return self.ai_usage.enabled;
         }
         self.addons.get(id).copied().unwrap_or(false)
     }
@@ -301,6 +542,10 @@ impl Settings {
     pub fn set_addon(&mut self, id: &str, on: bool) {
         if id == crate::addons::CLIPBOARD_HISTORY.id {
             self.clipboard_history = on;
+            return;
+        }
+        if id == crate::addons::AI_USAGE.id {
+            self.ai_usage.enabled = on;
             return;
         }
         self.addons.insert(id.to_string(), on);
@@ -376,6 +621,11 @@ impl Settings {
         p.long_break_min = p.long_break_min.clamp(1, 120);
         p.long_every = p.long_every.min(12);
         p.daily_goal = p.daily_goal.min(24);
+        self.ai_usage.thresholds.retain(|&t| (1..=99).contains(&t));
+        self.ai_usage.thresholds.sort_unstable();
+        self.ai_usage.thresholds.dedup();
+        self.ai_usage.runout_lead_minutes = self.ai_usage.runout_lead_minutes.min(240);
+        self.ai_usage.reset_soon_lead_minutes = self.ai_usage.reset_soon_lead_minutes.min(60);
         self
     }
 }
@@ -383,8 +633,34 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     #[test]fn compact_cycle_has_only_time_performance_and_network_and_old_usage_is_dropped(){
-        assert_eq!(ClosedView::Time.step(true),ClosedView::Performance);assert_eq!(ClosedView::Performance.step(true),ClosedView::Network);assert_eq!(ClosedView::Network.step(true),ClosedView::Time);assert_eq!(ClosedView::Time.step(false),ClosedView::Network);
-        let s:Settings=serde_json::from_str(r#"{"system_history":true,"addons":{"ai-usage":true},"ai_usage":{"accounts":[]}}"#).unwrap();let s=s.sanitized();assert!(!s.system_history&&!s.addon_on("ai-usage"));assert!(!serde_json::to_string(&s).unwrap().contains("ai_usage"));assert!(crate::addons::Addon::find("ai-usage").is_none());
+        assert_eq!(ClosedView::Time.step(true),ClosedView::Performance);
+        assert_eq!(ClosedView::Performance.step(true),ClosedView::Network);
+        assert_eq!(ClosedView::Network.step(true),ClosedView::Time);
+        assert_eq!(ClosedView::Time.step(false),ClosedView::Network);
+        assert_eq!(ClosedView::Network.step_with_ai(true,true),ClosedView::Ai);
+        assert_eq!(ClosedView::Ai.step_with_ai(true,true),ClosedView::Time);
+        assert_eq!(ClosedView::Time.step_with_ai(false,true),ClosedView::Ai);
+        let s:Settings=serde_json::from_str(r#"{"system_history":true,"addons":{"ai-usage":true},"ai_usage":{"accounts":[]}}"#).unwrap();
+        let s=s.sanitized();
+        assert!(!s.system_history&&!s.addon_on("ai-usage")&&!s.ai_usage.enabled&&!s.addon_on("ai_usage"));
+        assert!(crate::addons::Addon::find("ai-usage").is_none());
+        assert!(crate::addons::Addon::find("ai_usage").is_some());
+    }
+    #[test]
+    fn ai_usage_settings_back_compat_and_keeps_unknown_provider_ids() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.ai_usage.enabled);
+        assert_eq!(old.ai_usage.thresholds, vec![75, 90]);
+        assert!(old.ai_usage.active().next().is_none());
+
+        let raw = r#"{"ai_usage":{"enabled":true,"providers":{"copilot":{"enabled":true,"notify":false,"live":false},"claude":{"enabled":false,"notify":true,"live":false}}}}"#;
+        let loaded: Settings = serde_json::from_str(raw).unwrap();
+        assert!(loaded.ai_usage.enabled);
+        assert!(loaded.addon_on("ai_usage"));
+        assert!(!loaded.ai_usage.provider(crate::aiusage::Provider::ClaudeCode).enabled);
+        assert!(loaded.ai_usage.provider(crate::aiusage::Provider::Codex).enabled);
+        let saved = serde_json::to_string(&loaded).unwrap();
+        assert!(saved.contains("\"copilot\""), "unknown provider id must be preserved on save");
     }
     #[test]
     fn music_controls_default_on_for_existing_profiles_and_save_independently() {
@@ -513,13 +789,67 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_to_classic() {
-        // Files written before themes existed keep the black island.
+    fn style_theme_and_effect_defaults_and_legacy_migration() {
+        // Files written before style/theme/effect split keep Classic + Dark + Default.
         let s: Settings = serde_json::from_str(r#"{"idle_style":"eyes"}"#).unwrap();
-        assert_eq!(s.theme, Theme::Classic);
-        assert_eq!(serde_json::to_value(&s).unwrap()["theme"], "classic");
+        assert_eq!((s.style, s.theme, s.effect), (Style::Classic, Theme::Dark, Effect::Default));
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["style"], "classic");
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["effect"], "default");
+
+        // Legacy shape stored under "theme" migrates cleanly to style.
         let s: Settings = serde_json::from_str(r#"{"theme":"pill"}"#).unwrap();
-        assert_eq!(s.theme, Theme::Pill);
+        assert_eq!((s.style, s.theme, s.effect), (Style::Pill, Theme::Dark, Effect::Default));
+
+        for legacy in ["classic", "oyen", "glass", "acrylic", "pure_black"] {
+            let s: Settings = serde_json::from_str(&format!(r#"{{"theme":"{legacy}"}}"#)).unwrap();
+            assert_eq!((s.style, s.theme, s.effect), (Style::Classic, Theme::Dark, Effect::Default), "legacy {legacy}");
+        }
+
+        // Retired material values stored under "theme" migrate to "effect".
+        let s: Settings = serde_json::from_str(r#"{"style":"pill","theme":"mica"}"#).unwrap();
+        assert_eq!((s.style, s.theme, s.effect), (Style::Pill, Theme::Dark, Effect::Mica));
+        let s: Settings = serde_json::from_str(r#"{"theme":"glassmorphism"}"#).unwrap();
+        assert_eq!((s.style, s.theme, s.effect), (Style::Classic, Theme::Dark, Effect::Glassmorphism));
+
+        // Explicit style + legacy theme keeps style.
+        let s: Settings = serde_json::from_str(r#"{"style":"pill","theme":"classic"}"#).unwrap();
+        assert_eq!((s.style, s.theme, s.effect), (Style::Pill, Theme::Dark, Effect::Default));
+
+        let s: Settings = serde_json::from_str(r#"{"style":"pill","theme":"light","effect":"acrylic"}"#).unwrap();
+        assert_eq!((s.style, s.theme, s.effect), (Style::Pill, Theme::Light, Effect::Glassmorphism));
+        assert_eq!(serde_json::to_value(&s).unwrap()["effect"], "glassmorphism");
+
+        // All 24 independent (Style, Theme, Effect) combinations roundtrip.
+        for style in [Style::Classic, Style::Pill] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Auto] {
+                for effect in Effect::ALL {
+                    let s = Settings { style, theme, effect, ..Settings::default() };
+                    let j = serde_json::to_string(&s).unwrap();
+                    let back: Settings = serde_json::from_str(&j).unwrap();
+                    assert_eq!((back.style, back.theme, back.effect), (style, theme, effect));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn music_visualizer_defaults_on_and_roundtrips() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.music_visualizer);
+        for on in [false, true] {
+            let s = Settings { music_visualizer: on, ..Settings::default() };
+            let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back.music_visualizer, on);
+        }
+    }
+
+    #[test]
+    fn legacy_windows_accent_clock_color_migrates_to_white() {
+        let s: Settings = serde_json::from_str(r#"{"clock_color":"windows_accent"}"#).unwrap();
+        assert_eq!(s.clock_color, ClockColor::White);
+        assert_eq!(serde_json::to_value(&s).unwrap()["clock_color"], "white");
     }
 
     #[test]
@@ -585,8 +915,8 @@ mod tests {
         assert_eq!(s.sanitized().collapse_delay_ms, 380);
         assert_eq!(Settings::default().sanitized().collapse_delay_ms, 0);
         // A file from a newer Lumo keeps its version.
-        let s: Settings = serde_json::from_str(r#"{"settings_version":11}"#).unwrap();
-        assert_eq!(s.sanitized().settings_version, 11);
+        let s: Settings = serde_json::from_str(r#"{"settings_version":12}"#).unwrap();
+        assert_eq!(s.sanitized().settings_version, 12);
     }
 
     #[test]
@@ -643,5 +973,19 @@ mod tests {
         let j = serde_json::to_string_pretty(&s).unwrap();
         let back: Settings = serde_json::from_str(&j).unwrap();
         assert_eq!(s, back);
+    }
+
+    #[test]
+    fn island_lyrics_art_defaults_true_and_roundtrips() {
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert!(empty.island_lyrics_art);
+        assert!(Settings::default().island_lyrics_art);
+        for val in [false, true] {
+            let mut s = Settings::default();
+            s.island_lyrics_art = val;
+            let j = serde_json::to_string(&s).unwrap();
+            let back: Settings = serde_json::from_str(&j).unwrap();
+            assert_eq!(back.island_lyrics_art, val);
+        }
     }
 }

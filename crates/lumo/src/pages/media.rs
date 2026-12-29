@@ -395,12 +395,46 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, area: Rect) {
 }
 
 /// The same saved preference as Settings / the tray, available in Music.
-pub(crate) fn lrc_toggle(ui: &mut Ui, on: bool, enabled: bool, r: Rect) -> bool {
+/// Borderless capsule matching the Apple Music / macOS aesthetic.
+pub(crate) fn lrc_toggle(ui: &mut Ui, on: bool, enabled: bool, accent: Color, r: Rect) -> bool {
     let response = if enabled { ui.button(wid("media.lrc-toggle"), r.inset(-2.0, -2.0)) } else { Default::default() };
-    let ink=Color::white(if !enabled{0.24}else if on{0.95}else{0.55});
-    ui.c.fill_rrect(r,7.0,Color::white(if on{0.12}else{0.045}));
-    ui.c.stroke_rrect(r.inset(0.5,0.5),7.0,ink.mul_alpha(0.25),1.0);
-    ui.c.text("LRC",r,&TextStyle::new(10.0).weight(Weight::Semibold).center().color(ink));
+    let radius = r.h / 2.0;
+    let light = ui.c.look().light;
+    let (fill, ink) = if light {
+        let f = if !enabled {
+            Color::rgba(0.06, 0.06, 0.08, 0.05)
+        } else if on {
+            accent.mul_alpha(if response.pressed { 0.30 } else if response.hovered { 0.26 } else { 0.20 })
+        } else {
+            Color::rgba(0.06, 0.06, 0.08, if response.pressed { 0.14 } else if response.hovered { 0.11 } else { 0.07 })
+        };
+        let i = if !enabled {
+            palette::DISABLED
+        } else if on {
+            palette::TEXT
+        } else {
+            palette::TEXT_DIM
+        };
+        (f, i)
+    } else {
+        let f = if !enabled {
+            Color::white(0.04)
+        } else if on {
+            accent.mul_alpha(if response.pressed { 0.34 } else if response.hovered { 0.28 } else { 0.24 })
+        } else {
+            Color::white(if response.pressed { 0.16 } else if response.hovered { 0.12 } else { 0.08 })
+        };
+        let i = if !enabled {
+            Color::white(0.26)
+        } else if on {
+            palette::ON_ACCENT
+        } else {
+            Color::white(if response.hovered { 0.85 } else { 0.65 })
+        };
+        (f, i)
+    };
+    ui.c.fill_rrect(r, radius, fill);
+    ui.c.text("LRC", r, &TextStyle::new(10.0).weight(Weight::Semibold).center().color(ink));
     response.clicked
 }
 
@@ -637,47 +671,63 @@ struct RubyLay {
     h: f32,
 }
 
-/// Height of one line of pieces with their readings.
-fn ruby_line_h(size: f32) -> f32 {
-    let rs = roman_style(size).size;
-    size * LYRIC_LEADING + ROMAN_GAP + rs * 1.25
+// A multilingual song can have rows containing only Latin text or punctuation.
+// Keep those on the normal text path, including word-by-word highlighting.
+fn has_reading(piece: &Ruby) -> bool {
+    piece.roman.chars().any(char::is_alphabetic)
+}
+
+fn pronounced_row(pieces: &[Ruby]) -> Option<&[Ruby]> {
+    pieces.iter().any(has_reading).then_some(pieces)
 }
 
 /// Lay the pieces out left to right, each as wide as the wider of its text
 /// and its reading, wrapping whole pieces at `wrap_w`. Spaces between words
 /// become the same gap as the one set between pieces.
 fn layout_ruby(ui: &mut Ui, pieces: &[Ruby], size: f32, wrap_w: f32) -> RubyLay {
+    wrap_ruby(pieces, size, wrap_w, |text, style| ui.c.measure(text, style, 10_000.0).0)
+}
+
+fn wrap_ruby(pieces: &[Ruby], size: f32, wrap_w: f32, mut width: impl FnMut(&str, &TextStyle) -> f32) -> RubyLay {
     let (ps, rs) = (piece_style(size), roman_style(size));
-    let line_h = ruby_line_h(size);
+    let text_h = size * LYRIC_LEADING;
+    let reading_h = ROMAN_GAP + rs.size * 1.25;
+    let mut line_has_reading = false;
     let gap = (size * PIECE_GAP).round();
-    let space = ui.c.measure("a a", &ps, 10_000.0).0 - ui.c.measure("aa", &ps, 10_000.0).0;
+    let space = width("a a", &ps) - width("aa", &ps);
     let mut lay = RubyLay { pieces: Vec::with_capacity(pieces.len()), ..Default::default() };
     let (mut x, mut y, mut any) = (0.0f32, 0.0f32, false);
     for p in pieces {
         // A run with no reading (English inside a Korean line, say) wraps
         // word by word like ordinary text; a piece with a reading stays whole.
-        let words: Vec<&str> = if p.roman.is_empty() { p.text.split_whitespace().collect() } else { vec![p.text.trim()] };
+        let reading = has_reading(p);
+        let words: Vec<&str> = if !reading { p.text.split_whitespace().collect() } else { vec![p.text.trim()] };
         for (i, text) in words.into_iter().enumerate() {
             if text.is_empty() {
                 continue;
             }
-            let tw = ui.c.measure(text, &ps, 10_000.0).0;
-            let rw = if p.roman.is_empty() { 0.0 } else { ui.c.measure(&p.roman, &rs, 10_000.0).0 };
+            let tw = width(text, &ps);
+            let rw = if !reading { 0.0 } else { width(&p.roman, &rs) };
             let w = tw.max(rw);
             if any {
                 x += if i > 0 { space } else { gap };
             }
             if any && x + w > wrap_w {
                 x = 0.0;
-                y += line_h + RUBY_LINE_GAP;
+                y += text_h;
+                if line_has_reading {
+                    y += reading_h + RUBY_LINE_GAP;
+                }
+                line_has_reading = false;
             }
+            line_has_reading |= reading;
             lay.pieces.push(Placed { text: text.to_string(), roman: p.roman.clone(), x, y, text_w: tw, roman_w: rw });
             x += w;
             lay.w = lay.w.max(x.min(wrap_w));
             any = true;
         }
     }
-    lay.h = y + line_h;
+    lay.h = y + text_h + if line_has_reading { reading_h } else { 0.0 };
     lay
 }
 
@@ -834,7 +884,7 @@ fn draw_synced(
         let (size, size_q) = lyric_size(1.0 - d);
         let k = size / size_q;
         let text = text_of(r);
-        let ruby = if ctx.pronounce && !text.is_empty() { rubies.get(r - off).map(Vec::as_slice).filter(|p| !p.is_empty()) } else { None };
+        let ruby = if ctx.pronounce && !text.is_empty() { rubies.get(r - off).and_then(|p| pronounced_row(p)) } else { None };
         let wrap_w = vp.w * size_q / LYRIC_MAX;
         let (w, lay_h) = match ruby {
             _ if text.is_empty() => (dots_width(size) / k, size_q * LYRIC_LEADING * open),
@@ -888,7 +938,7 @@ fn draw_synced(
             let pill = Rect::new(vp.x - 8.0, y - 3.0, row.w + 16.0, row.h + 6.0);
             let resp = ui.button(wid_n("media_lyric", row.r as u64), intersect(pill, vp));
             if resp.hovered {
-                let bg = if resp.pressed { 0.12 } else { 0.07 };
+                let bg = if resp.pressed { 0.12 } else { 0.06 };
                 ui.c.fill_rrect(pill, 8.0, Color::white(bg * fade));
                 alpha = alpha.max(0.8 * fade);
             }
@@ -983,7 +1033,7 @@ fn draw_plain(
     let start = lines.iter().position(|x| !x.text.trim().is_empty()).unwrap_or(lines.len());
     let end = (start + PLAIN_MAX_LINES).min(lines.len());
     let shown = &lines[start..end];
-    let pieces = |i: usize| if ctx.pronounce { rubies.get(start + i).map(Vec::as_slice).filter(|p| !p.is_empty()) } else { None };
+    let pieces = |i: usize| if ctx.pronounce { rubies.get(start + i).and_then(|p| pronounced_row(p)) } else { None };
 
     let mut heights: Vec<f32> = Vec::with_capacity(shown.len());
     for (i, line) in shown.iter().enumerate() {
@@ -1048,6 +1098,36 @@ fn draw_plain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_rows_in_multilingual_songs_use_normal_lyrics() {
+        for pieces in [
+            lumo_core::romanize::korean_ruby("Here's a long English line (hey)"),
+            lumo_core::romanize::chinese_ruby("English lyrics!"),
+            vec![Ruby { text: "!".into(), roman: "!".into() }],
+        ] {
+            assert!(pronounced_row(&pieces).is_none());
+        }
+        assert!(pronounced_row(&lumo_core::romanize::korean_ruby("hello 안녕")).is_some());
+    }
+
+    #[test]
+    fn only_wrapped_lines_with_readings_take_extra_height() {
+        let pieces = [
+            Ruby { text: "one two".into(), roman: String::new() },
+            Ruby { text: "안녕".into(), roman: "annyeong".into() },
+            Ruby { text: "end".into(), roman: String::new() },
+        ];
+        let size = 15.0;
+        let layout = wrap_ruby(&pieces, size, 40.0, |text, _| text.chars().count() as f32 * 5.0);
+        let text = size * LYRIC_LEADING;
+        let extra = ROMAN_GAP + roman_style(size).size * 1.25;
+        assert_eq!(layout.pieces[2].y, text);
+        assert_eq!(layout.pieces[3].y, 2.0 * text + extra + RUBY_LINE_GAP);
+        assert_eq!(layout.h, 3.0 * text + extra + RUBY_LINE_GAP);
+        let last = wrap_ruby(&pieces[..2], size, 40.0, |text, _| text.chars().count() as f32 * 5.0);
+        assert_eq!(last.h, 2.0 * text + extra);
+    }
 
     #[test]
     fn loading_and_missing_lyrics_keep_the_player_height_and_offset() {

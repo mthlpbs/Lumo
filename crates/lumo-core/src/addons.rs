@@ -87,8 +87,17 @@ pub const CLIPBOARD_HISTORY: Addon = Addon {
     files: &[],
 };
 
+/// AI usage tracker: Codex, Claude Code & Antigravity plan limits and alerts.
+pub const AI_USAGE: Addon = Addon {
+    id: "ai_usage",
+    title: "AI usage",
+    blurb: "Plan limits & alerts  ›",
+    tag: "",
+    files: &[],
+};
+
 /// Every add-on, in the order the Add-ons page lists them.
-pub const ALL: [&Addon; 2] = [&SCRIPT_READER, &CLIPBOARD_HISTORY];
+pub const ALL: [&Addon; 3] = [&SCRIPT_READER, &CLIPBOARD_HISTORY, &AI_USAGE];
 
 /// Where an add-on stands, as the Add-ons page shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +156,7 @@ mod tests {
             assert!(Addon::find(id).is_none());
         }
         assert_eq!(Addon::find("script"), Some(&SCRIPT_READER));
+        assert_eq!(Addon::find("ai_usage"), Some(&AI_USAGE));
         assert!(ALL.iter().all(|a| !a.downloads()));
     }
 }

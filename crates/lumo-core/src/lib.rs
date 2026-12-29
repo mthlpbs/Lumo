@@ -8,6 +8,7 @@
 //! phone), so the tests can drive them over real sockets.
 
 pub mod addons;
+pub mod aiusage;
 pub mod applemusic;
 pub mod cliphist;
 pub mod datetime;
@@ -31,6 +32,7 @@ pub mod script;
 pub mod settings;
 pub mod sha256;
 pub mod shelf;
+pub mod spectrum;
 pub mod spring;
 pub mod store;
 pub mod svgpath;

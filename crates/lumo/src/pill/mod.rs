@@ -16,18 +16,18 @@ use crate::island::Geom;
 use crate::state::AppState;
 use crate::ui::Ui;
 use lumo_core::geom::Rect;
-use lumo_core::settings::Theme;
+use lumo_core::settings::Style;
 
 /// The island floats this far below the screen's top edge (DIPs).
 pub const TOP_GAP: f32 = 8.0;
 
-pub fn on(theme: Theme) -> bool {
-    theme == Theme::Pill
+pub fn on(style: Style) -> bool {
+    style == Style::Pill
 }
 
-/// The island's size for `m` in the Pill theme, or `None` for Classic's.
+/// The island's size for `m` in the Pill style, or `None` for Classic's.
 pub fn geom(m: &Mode, st: &AppState) -> Option<Geom> {
-    if !on(st.settings.theme) {
+    if !on(st.settings.style) {
         return None;
     }
     match m {
@@ -45,7 +45,7 @@ pub fn geom(m: &Mode, st: &AppState) -> Option<Geom> {
 
 /// Draw the collapsed `m` the Pill way. `false` = draw it as Classic does.
 pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) -> bool {
-    if !on(st.settings.theme) {
+    if !on(st.settings.style) {
         return false;
     }
     match m {
@@ -58,10 +58,10 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, m: &Mode, body: Rect) -> bool {
     }
 }
 
-/// Whether the collapsed `m` needs ambient frames in the Pill theme
+/// Whether the collapsed `m` needs ambient frames in the Pill style
 /// (`None` = as in Classic).
 pub fn is_live(m: &Mode, st: &AppState) -> Option<bool> {
-    if !on(st.settings.theme) {
+    if !on(st.settings.style) {
         return None;
     }
     match m {
@@ -74,7 +74,7 @@ pub fn is_live(m: &Mode, st: &AppState) -> Option<bool> {
 /// The next time the Pill content of `m` changes on its own (a one-shot
 /// wake, never a poll), on top of Classic's.
 pub fn next_wake(m: &Mode, st: &AppState) -> Option<f64> {
-    if !on(st.settings.theme) {
+    if !on(st.settings.style) {
         return None;
     }
     match m {

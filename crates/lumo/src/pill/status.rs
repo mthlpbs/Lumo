@@ -17,7 +17,7 @@ use crate::state::AppState;
 use crate::ui::Ui;
 use lumo_core::datetime::{fmt_clock, fmt_date_short};
 use lumo_core::geom::{palette, Color, Rect};
-use lumo_core::settings::{IdleStyle, Theme};
+use lumo_core::settings::{IdleStyle, Style};
 use std::cell::Cell;
 
 /// Every resting pill is this tall, a capsule.
@@ -55,24 +55,24 @@ thread_local! {
     static WIDTH: Cell<Option<f32>> = const { Cell::new(None) };
 }
 
-/// The idle looks a theme offers, in the pickers' order. Status is the Pill
-/// theme's own: the other themes draw the clock for it.
-pub fn looks(theme: Theme) -> &'static [IdleStyle] {
+/// The idle looks a style offers, in the pickers' order. Status is the Pill
+/// style's own: the other styles draw the clock for it.
+pub fn looks(style: Style) -> &'static [IdleStyle] {
     const ALL: [IdleStyle; 4] = [IdleStyle::Clock, IdleStyle::Minimal, IdleStyle::Hidden, IdleStyle::Status];
-    if super::on(theme) {
+    if super::on(style) {
         &ALL
     } else {
         &ALL[..3]
     }
 }
 
-/// The look `theme` draws for `style`, which a picker marks: outside Pill,
+/// The look `style` draws for `idle`, which a picker marks: outside Pill,
 /// Status shows the clock (and comes back when Pill does).
-pub fn shown(theme: Theme, style: IdleStyle) -> IdleStyle {
-    if style == IdleStyle::Eyes || (style == IdleStyle::Status && !super::on(theme)) {
+pub fn shown(style: Style, idle: IdleStyle) -> IdleStyle {
+    if idle == IdleStyle::Eyes || (idle == IdleStyle::Status && !super::on(style)) {
         IdleStyle::Clock
     } else {
-        style
+        idle
     }
 }
 
@@ -205,20 +205,20 @@ mod tests {
     use lumo_core::store::Store;
 
     #[test]
-    fn status_is_the_pill_themes_own() {
-        assert_eq!(looks(Theme::Pill).last(), Some(&IdleStyle::Status));
-        assert_eq!(shown(Theme::Pill, IdleStyle::Status), IdleStyle::Status);
-        for theme in [Theme::Classic] {
-            assert_eq!(looks(theme), &looks(Theme::Pill)[..3], "{theme:?}");
+    fn status_is_the_pill_styles_own() {
+        assert_eq!(looks(Style::Pill).last(), Some(&IdleStyle::Status));
+        assert_eq!(shown(Style::Pill, IdleStyle::Status), IdleStyle::Status);
+        for style in [Style::Classic] {
+            assert_eq!(looks(style), &looks(Style::Pill)[..3], "{style:?}");
             // They draw the clock for it, so a picker marks Clock.
-            assert_eq!(shown(theme, IdleStyle::Status), IdleStyle::Clock, "{theme:?}");
-            assert_eq!(shown(theme, IdleStyle::Eyes), IdleStyle::Clock, "{theme:?}");
+            assert_eq!(shown(style, IdleStyle::Status), IdleStyle::Clock, "{style:?}");
+            assert_eq!(shown(style, IdleStyle::Eyes), IdleStyle::Clock, "{style:?}");
         }
     }
 
     #[test]
     fn the_bar_is_a_capsule_that_makes_room_for_the_battery() {
-        let mut st = AppState::new(Settings { theme: Theme::Pill, idle_style: IdleStyle::Status, ..Settings::default() }, Store::default());
+        let mut st = AppState::new(Settings { style: Style::Pill, idle_style: IdleStyle::Status, ..Settings::default() }, Store::default());
         st.volume.known = true;
         st.power.has_battery = false;
         let bare = geom(&st).unwrap();

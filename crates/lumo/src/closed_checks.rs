@@ -77,12 +77,12 @@ fn layouts_render_in_both_themes_and_scroll_has_three_views() {
     if let Some(p) = &output {
         std::fs::create_dir_all(p).unwrap();
     }
-    for theme in [Theme::Classic, Theme::Pill] {
+    for style in [Style::Classic, Style::Pill] {
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            app.st.settings.theme = theme;
+            app.st.settings.style = style;
             app.gfx.set_dpi(scale * 96.0);
             app.island
-                .set_floating(pill::on(theme).then_some(pill::TOP_GAP));
+                .set_floating(pill::on(style).then_some(pill::TOP_GAP));
             for view in [ClosedView::Performance, ClosedView::Network] {
                 app.st.closed_view = view;
                 app.mode = Mode::Readout(view);
@@ -103,7 +103,7 @@ fn layouts_render_in_both_themes_and_scroll_has_three_views() {
                 if scale == 1.25 {
                     if let Some(dir) = &output {
                         crate::png::save_rgba(
-                            dir.join(format!("compact-{view:?}-{theme:?}.png")),
+                            dir.join(format!("compact-{view:?}-{style:?}.png")),
                             w as u32,
                             h as u32,
                             &crate::png::pbgra_to_rgba(&p),
@@ -121,7 +121,6 @@ fn layouts_render_in_both_themes_and_scroll_has_three_views() {
         ] {
             for color in [
                 ClockColor::White,
-                ClockColor::WindowsAccent,
                 ClockColor::Blue,
                 ClockColor::Mint,
                 ClockColor::Rose,

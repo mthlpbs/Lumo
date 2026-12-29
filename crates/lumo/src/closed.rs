@@ -19,7 +19,6 @@ pub fn clock_style(st: &AppState, size: f32) -> TextStyle {
     });
     style.color = match st.settings.clock_color {
         ClockColor::White => Color::white(1.0),
-        ClockColor::WindowsAccent => st.accent,
         ClockColor::Blue => Color::hex(0x8EC5FF),
         ClockColor::Mint => Color::hex(0x8DE0C1),
         ClockColor::Rose => Color::hex(0xFFB2CD),
@@ -29,7 +28,7 @@ pub fn clock_style(st: &AppState, size: f32) -> TextStyle {
 }
 /// Clock baseline; compact readout values add one DIP for legibility.
 pub fn clock_size(st: &AppState) -> f32 {
-    if crate::pill::on(st.settings.theme)
+    if crate::pill::on(st.settings.style)
         && st.settings.idle_style != lumo_core::settings::IdleStyle::Status
     {
         15.0
@@ -145,6 +144,50 @@ pub fn draw(ui: &mut Ui, st: &AppState, view: ClosedView, body: Rect) {
         ui.c.fill_rect(
             Rect::new(body.center().x, body.y + 8.0, 1.0, body.h - 16.0),
             Color::white(0.12),
+        );
+    } else if view == ClosedView::Ai {
+        use lumo_core::aiusage::Provider;
+        let mut parts: Vec<String> = Vec::new();
+        let mut worst: f32 = -1.0;
+        for p in st.settings.ai_usage.active() {
+            let max_pct = st
+                .store
+                .ai_usage
+                .snapshot(p)
+                .and_then(|s| s.windows.iter().map(|w| w.used_pct).reduce(f32::max));
+            match max_pct {
+                Some(pct) => {
+                    worst = worst.max(pct);
+                    parts.push(format!("{} {:.0}%", p.short_code(), pct.round()));
+                }
+                None => parts.push(format!("{} —", p.short_code())),
+            }
+        }
+        let text = if parts.is_empty() {
+            "AI off".to_string()
+        } else {
+            parts.join(" · ")
+        };
+        let ink = if worst >= 99.9 {
+            lumo_core::geom::palette::RED
+        } else if worst >= 90.0 {
+            lumo_core::geom::palette::ORANGE
+        } else if worst >= 75.0 {
+            lumo_core::geom::palette::YELLOW
+        } else if worst >= 0.0 {
+            Color::white(0.96)
+        } else {
+            Color::white(0.45)
+        };
+        let _ = Provider::ALL;
+        ui.c.text(
+            &text,
+            Rect::new(body.x + 12.0, body.y, body.w - 24.0, body.h),
+            &TextStyle::new(clock_size(st) - 0.5)
+                .weight(Weight::Semibold)
+                .tabular()
+                .center()
+                .color(ink),
         );
     }
 }

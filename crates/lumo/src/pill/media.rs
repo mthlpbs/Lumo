@@ -36,6 +36,8 @@ pub(crate) const H_READS: f32 = 46.0;
 /// The pill is its text plus this much: the art and the equalizer with
 /// their gaps, the same on both sides so the text centres (spec 6.5).
 const SIDES: f32 = 88.0;
+/// Width overhead when the album art is hidden while lyrics are shown.
+const SIDES_NO_ART: f32 = 62.0;
 const MIN_W: f32 = 240.0;
 const MAX_W: f32 = 520.0;
 /// The song ("Title · artist") is held to the spec's width for a title on
@@ -118,29 +120,33 @@ pub fn draw(ui: &mut Ui, st: &mut AppState, body: Rect) -> bool {
     let cy = body.center().y;
     let accent = st.media_accent();
 
+    let show_art = st.settings.island_lyrics_art || !super::lyric::sings(st);
     let art = Rect::new(body.x + ART_INSET, cy - ART / 2.0, ART, ART);
-    draw_art(ui, st, art, lerp(PAUSED_ART, 1.0, level));
+    if show_art {
+        draw_art(ui, st, art, lerp(PAUSED_ART, 1.0, level));
+    }
     // The bars keep moving while they sink at a pause; on battery saver they stand.
     let moving = (playing || level > 0.0) && !st.power.saver;
     let eq_x = body.right() - EQ_RIGHT - EQ_W;
     // The open card's equalizer colour, so the bars keep it through a morph.
-    equalizer(ui, eq_x, cy, super::music::eq_color(accent), level, moving, now);
-    middle(ui, st, body, art.right() + TEXT_CLEAR, eq_x - TEXT_CLEAR, lerp(PAUSED_TEXT, 1.0, level));
+    equalizer(ui, eq_x, cy, super::music::eq_color(accent), level, moving, st);
+    let text_left = if show_art { art.right() + TEXT_CLEAR } else { body.x + 14.0 };
+    middle(ui, st, body, text_left, eq_x - TEXT_CLEAR, lerp(PAUSED_TEXT, 1.0, level));
     true
 }
 
 /// The middle of a music pill, in this theme and in the others while a song
 /// sings (`activities::draw_music`): the line being sung, or the song,
-/// centred on `body` and cut to `x0..x1`, where the art and the bars (or
-/// kept for [`fit_w`].
+/// centred in `x0..x1`, where the art (if shown) and the bars sit.
 pub(crate) fn middle(ui: &mut Ui, st: &AppState, body: Rect, x0: f32, x1: f32, alpha: f32) {
-    // The text centres on the pill in a box as wide as the widest pill's
-    // text, so its layout doesn't change with the pill's width on each
-    // frame of a morph, cut where the art and the bars are.
+    // The text centres in a box as wide as the widest pill's text, so its
+    // layout doesn't change with the pill's width on each frame of a morph,
+    // cut where the art and the bars are.
     let h = height(st);
-    let area = Rect::new(body.center().x - (MAX_W - SIDES) / 2.0, body.center().y - h / 2.0, MAX_W - SIDES, h);
+    let sides = if st.settings.island_lyrics_art || !super::lyric::sings(st) { SIDES } else { SIDES_NO_ART };
+    let area = Rect::new((x0 + x1) / 2.0 - (MAX_W - sides) / 2.0, body.center().y - h / 2.0, MAX_W - sides, h);
     ui.c.clip(Rect::new(x0, body.y, (x1 - x0).max(0.0), body.h));
-    let want = draw_text(ui, st, area, alpha, st.now);
+    let want = draw_text(ui, st, area, alpha, st.now, sides);
     ui.c.unclip();
     if want != FIT_W.get() {
         FIT_W.set(want);
@@ -159,7 +165,7 @@ pub(crate) fn fit_w() -> f32 {
 /// still and the pill draws only when its text changes.
 pub fn is_live(st: &AppState) -> Option<bool> {
     let playing = st.media.as_ref().is_some_and(|m| m.is_playing());
-    Some(playing && !st.power.saver)
+    Some(playing && !st.power.saver && !(st.settings.music_visualizer && st.spectrum_live))
 }
 
 /// The next line and the end of the peek (the line takes over from the
@@ -197,8 +203,8 @@ fn smooth(t: f32) -> f32 {
 }
 
 /// The width the pill needs for text `w` wide, at most `max`.
-fn fit(w: f32, max: f32) -> f32 {
-    (((w + SIDES) / W_STEP).ceil() * W_STEP).clamp(MIN_W, max)
+fn fit(w: f32, max: f32, sides: f32) -> f32 {
+    (((w + sides) / W_STEP).ceil() * W_STEP).clamp(MIN_W, max)
 }
 
 /// Run `f` with everything it draws `a` times as opaque.
@@ -213,7 +219,7 @@ fn faded<R>(ui: &mut Ui, a: f32, f: impl FnOnce(&mut Ui) -> R) -> R {
 /// The middle: the line being sung, or the song (dimmed by `paused_a` while
 /// paused). The two cross-fade when one takes over from the other. Returns
 /// the pill width the text needs.
-fn draw_text(ui: &mut Ui, st: &AppState, area: Rect, paused_a: f32, now: f64) -> f32 {
+fn draw_text(ui: &mut Ui, st: &AppState, area: Rect, paused_a: f32, now: f64, sides: f32) -> f32 {
     // The title holds the middle while a new track peeks. The line still
     // draws then, unseen, so the lyric lane keeps its fade state frame to
     // frame. A paused line dims with `paused_a`, as the song does.
@@ -235,17 +241,17 @@ fn draw_text(ui: &mut Ui, st: &AppState, area: Rect, paused_a: f32, now: f64) ->
     if k < 1.0 {
         ui.request_anim();
     }
-    let song = Rect::new(area.center().x - (SONG_MAX_W - SIDES) / 2.0, area.y, SONG_MAX_W - SIDES, area.h);
+    let song = Rect::new(area.center().x - (SONG_MAX_W - sides) / 2.0, area.y, SONG_MAX_W - sides, area.h);
     if !sung {
         // A line that just ended can't be drawn fading out (the lyric lane
         // has let go of it), so the title fades in on its own.
-        return fit(draw_song(ui, st, song, paused_a * k), SONG_MAX_W);
+        return fit(draw_song(ui, st, song, paused_a * k), SONG_MAX_W, sides);
     }
     if k < 1.0 {
         draw_song(ui, st, song, paused_a * (1.0 - k));
     }
     // The line's width, or its reading's when that is wider.
-    line_w.map_or(FIT_W.get(), |w| fit(w, MAX_W))
+    line_w.map_or(FIT_W.get(), |w| fit(w, MAX_W, sides))
 }
 
 /// "Title · artist" centred in `area`: the title semibold, the artist dim,
@@ -322,13 +328,20 @@ fn draw_art(ui: &mut Ui, st: &AppState, r: Rect, alpha: f32) {
     ui.c.set_alpha(previous_alpha);
 }
 
-/// Four bars in the album's colour from `x`: rising and falling while
-/// music plays, all low and still while it's paused (`level` eases from
-/// one to the other).
-fn equalizer(ui: &mut Ui, x: f32, cy: f32, color: Color, level: f32, moving: bool, t: f64) {
+/// Four bars in the album's colour from `x`: live audio-reactive amplifier
+/// bars when enabled and available, original wave animation when off (or while
+/// loopback isn't live yet), or calm static bars on battery saver / paused
+/// (`level` eases play/pause).
+fn equalizer(ui: &mut Ui, x: f32, cy: f32, color: Color, level: f32, moving: bool, st: &AppState) {
     let s = ui.c.scale().max(0.1);
     for (i, still) in BARS_STILL.iter().enumerate() {
-        let k = if moving { bounce(i, t) } else { *still };
+        let k = if !moving {
+            *still
+        } else if st.settings.music_visualizer && st.spectrum_live {
+            st.spectrum[i].clamp(0.0, 1.0)
+        } else {
+            bounce(i, st.now)
+        };
         let h = BAR_LOW + (BAR_HIGH - BAR_LOW) * k * level;
         // Whole pixels across: 3 DIP bars stay crisp at 100 %.
         let bx = ((x + i as f32 * (BAR_W + BAR_GAP)) * s).round() / s;
@@ -380,7 +393,7 @@ mod tests {
         use crate::gfx::Gfx;
         use crate::state::{LyricsState, LyricsStatus};
         use crate::ui::{Input, Ui};
-        use lumo_core::settings::Theme;
+        use lumo_core::settings::Style;
         use windows::{core::w, Win32::{Foundation::RECT, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*}};
         let hwnd = unsafe { CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, w!("STATIC"), w!("Lumo music fixture"), WS_POPUP, 0, 0, 1, 1, None, None, GetModuleHandleW(None).unwrap(), None).unwrap() };
         let mut gfx = Gfx::static_window(96.0, hwnd).unwrap();
@@ -388,7 +401,7 @@ mod tests {
             gfx.set_dpi(scale * 96.0);
             for (case, color) in [Color::hex(0xFF2060), Color::hex(0x20FF80), Color::hex(0x4080FF), Color::hex(0xFF8020), Color::hex(0xC040FF)].into_iter().enumerate() {
                 let mut st = playing(&format!("Paper Boats {case}"));
-                st.settings.theme = Theme::Pill; st.power.saver = true; st.now = 100.0;
+                st.settings.style = Style::Pill; st.power.saver = true; st.now = 100.0;
                 let media = st.media.as_mut().unwrap();
                 media.art_color = Some(color);
                 media.timeline = Timeline::new(if case == 2 { 0.0 } else { 12.0 }, 200.0, st.now, case != 3);
@@ -424,16 +437,17 @@ mod tests {
 
     #[test]
     fn the_pill_fits_its_text_in_steps_between_the_spec_widths() {
-        assert_eq!(fit(0.0, MAX_W), MIN_W, "short text: the narrowest pill");
-        assert_eq!(fit(200.0, MAX_W), 288.0, "text + 88, already a whole step");
-        assert_eq!(fit(153.0, MAX_W), 248.0, "241 rounds up to the next 8");
-        assert_eq!(fit(1_000.0, MAX_W), MAX_W, "a long line: the widest pill, ellipsized");
-        assert_eq!(fit(1_000.0, SONG_MAX_W), SONG_MAX_W, "a long title stops at the peek's width");
-        assert_eq!(fit(200.0, SONG_MAX_W), 288.0, "a title that fits is the same either way");
+        assert_eq!(fit(0.0, MAX_W, SIDES), MIN_W, "short text: the narrowest pill");
+        assert_eq!(fit(200.0, MAX_W, SIDES), 288.0, "text + 88, already a whole step");
+        assert_eq!(fit(153.0, MAX_W, SIDES), 248.0, "241 rounds up to the next 8");
+        assert_eq!(fit(1_000.0, MAX_W, SIDES), MAX_W, "a long line: the widest pill, ellipsized");
+        assert_eq!(fit(1_000.0, SONG_MAX_W, SIDES), SONG_MAX_W, "a long title stops at the peek's width");
+        assert_eq!(fit(200.0, SONG_MAX_W, SIDES), 288.0, "a title that fits is the same either way");
+        assert!(fit(200.0, MAX_W, SIDES_NO_ART) < fit(200.0, MAX_W, SIDES), "hiding art narrows the pill");
         for max in [SONG_MAX_W, MAX_W] {
             let mut w = 0.0;
             while w < 600.0 {
-                let f = fit(w, max);
+                let f = fit(w, max, SIDES);
                 assert!(f >= w + SIDES || f == max, "{w} wide text fits in {f}");
                 // The caps hold every longer text, so they needn't be whole steps.
                 assert!(f % W_STEP == 0.0 || f == max, "{f} is a whole step");

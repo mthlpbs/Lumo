@@ -331,13 +331,13 @@ mod tests {
     use super::*;
     use lumo_core::frames::FrameRate;
     use lumo_core::pomodoro::RunState;
-    use lumo_core::settings::{Settings, Theme};
+    use lumo_core::settings::{Settings, Style};
     use lumo_core::store::Store;
     use lumo_core::sysmon::{GpuReading, Reading};
 
     fn state() -> AppState {
         let mut st = AppState::new(Settings::default(), Store::default());
-        st.settings.theme = Theme::Pill;
+        st.settings.style = Style::Pill;
         st.now = 1000.0;
         st
     }

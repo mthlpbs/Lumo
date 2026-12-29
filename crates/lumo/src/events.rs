@@ -91,6 +91,8 @@ pub enum AppEvent {
     AppleMusic(AppleMusicStatus),
     /// Master volume changed (0..=1).
     Volume { level: f32, muted: bool },
+    /// Live 4-band audio spectrum (0..=1) from the lazy WASAPI loopback visualizer.
+    Spectrum([f32; 4]),
     Power(PowerState),
     Bluetooth { name: String, connected: bool, battery: Option<u8>, audio: bool },
     /// A full-screen app took over (or left) the island's monitor. `true` is
@@ -131,4 +133,6 @@ pub enum AppEvent {
     Autostart(bool),
     /// Free-form log line from a service thread.
     Log(String),
+    /// AI usage snapshot read off the UI thread.
+    AiUsage(lumo_core::aiusage::ProviderSnapshot),
 }

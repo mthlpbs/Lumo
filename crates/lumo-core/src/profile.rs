@@ -118,7 +118,9 @@ mod tests {
         assert_eq!(target, temp.0.join("Lumo"));
         for name in ["settings.json", "settings.bak.json"] {
             let clean: serde_json::Value = serde_json::from_slice(&fs::read(target.join(name)).unwrap()).unwrap();
-            assert_eq!(clean["theme"], "classic");
+            assert_eq!(clean["style"], "classic");
+            assert_eq!(clean["theme"], "dark");
+            assert_eq!(clean["effect"], "default");
             assert!(clean.get("application").is_none());
         }
         for name in ["data.json", "paired-phones.bin", "lyrics/song.json"] {
@@ -153,6 +155,8 @@ mod tests {
         let target = prepare(&temp.0).unwrap();
         assert_eq!(fs::read(target.join("settings.json")).unwrap(), b"broken JSON");
         let backup: crate::settings::Settings = serde_json::from_slice(&fs::read(target.join("settings.bak.json")).unwrap()).unwrap();
-        assert_eq!(backup.theme, crate::settings::Theme::Classic);
+        assert_eq!(backup.style, crate::settings::Style::Classic);
+        assert_eq!(backup.theme, crate::settings::Theme::Dark);
+        assert_eq!(backup.effect, crate::settings::Effect::Default);
     }
 }

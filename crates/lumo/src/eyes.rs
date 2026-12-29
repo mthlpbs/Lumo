@@ -1,10 +1,11 @@
 use crate::{
     commands::Sound,
-    gfx::{Gfx, TextStyle, Weight},
+    gfx::{Canvas, Gfx, Image, ImageData, TextStyle, Weight},
+    icons::Icon,
     services::{self, Services},
 };
 use lumo_core::{
-    geom::{Color, Rect},
+    geom::{Color, Point, Rect},
     settings::EyeSettings,
 };
 use windows::{
@@ -25,38 +26,82 @@ struct Active {
     total: f64,
     last: Option<f64>,
     idle: f64,
+    /// Idle seconds credited provisionally while waiting for the 60s pause threshold.
+    credited_idle: f64,
+    paused: bool,
 }
+
 impl Active {
     fn sample(&mut self, now: f64, idle: f64, video: bool) -> bool {
-        let dt = self.last.replace(now).map_or(0., |t| (now - t).max(0.));
+        let dt = self.last.replace(now).map_or(0.0, |t| (now - t).max(0.0));
         // Input timestamps only. Never inspect keys or pointer positions.
-        let previous = self.idle;
-        self.idle = if video { 0. } else { idle };
-        if self.idle >= 300. || dt >= 300. || (previous + dt >= 300. && self.idle < 1.) {
-            self.short = 0.;
-            self.total = 0.;
+        let prev_idle = self.idle;
+        let eff_idle = if video { 0.0 } else { idle.max(0.0) };
+        self.idle = eff_idle;
+
+        // Long absence (>= 5 min idle or >= 5 min sleep gap without video): reset session.
+        if eff_idle >= 300.0
+            || (!video && dt >= 300.0)
+            || (!video && prev_idle + dt >= 300.0 && eff_idle < 1.0 && dt >= 60.0)
+        {
+            self.short = 0.0;
+            self.total = 0.0;
+            self.credited_idle = 0.0;
+            self.paused = true;
             return false;
         }
-        // Keep a provisional minute for reading. Once Windows reports a full
-        // idle minute, rewind to the last input and wait for activity.
-        if dt == 0. || dt > 65. {
-            return false;
-        }
-        if self.idle >= 60. {
-            if previous < 60. {
-                let rollback = previous.min(self.short);
+
+        // Idle pause (>= 60 s without input): roll back the provisional idle window once.
+        if eff_idle >= 60.0 {
+            if !self.paused {
+                let rollback = self.credited_idle.min(self.short);
                 self.short -= rollback;
-                self.total = (self.total - rollback).max(0.);
+                self.total = (self.total - rollback).max(0.0);
+                self.credited_idle = 0.0;
+                self.paused = true;
             }
             return false;
         }
-        if previous >= 60. {
+
+        if dt <= 0.0 {
+            self.paused = false;
             return false;
         }
-        let active = dt;
+
+        // Just returned from a 1-5 min idle pause: resume cleanly on the next interval.
+        if self.paused {
+            self.paused = false;
+            self.credited_idle = 0.0;
+            return false;
+        }
+
+        // Cap any single delayed tick at 60s instead of dropping it entirely.
+        let active = dt.min(60.0);
         self.short += active;
         self.total += active;
+        if eff_idle > prev_idle {
+            self.credited_idle = (self.credited_idle + active).min(eff_idle);
+        } else {
+            self.credited_idle = eff_idle;
+        }
         true
+    }
+
+    fn next_interval(&self, cfg: &EyeSettings, ui_open: bool) -> f64 {
+        if ui_open {
+            return 1.0;
+        }
+        if self.paused {
+            if self.idle >= 300.0 {
+                return 15.0;
+            }
+            return (300.0 - self.idle).clamp(1.0, 5.0);
+        }
+        let mut rem = (cfg.minutes.max(1) as f64 * 60.0 - self.short).max(0.0);
+        if cfg.long_after > 0 {
+            rem = rem.min((cfg.long_after as f64 * 60.0 - self.total).max(0.0));
+        }
+        rem.clamp(0.25, 5.0)
     }
 }
 #[derive(Default)]
@@ -83,11 +128,22 @@ fn idle_seconds(now_tick: u32, last_input_tick: u32) -> f64 {
 }
 
 impl Protector {
+    pub fn on_settings_changed(&mut self, cfg: &EyeSettings, now: f64) {
+        if !cfg.enabled {
+            *self = Self::default();
+        } else {
+            // Wake promptly so interval/toggle edits apply immediately.
+            self.next = now;
+        }
+    }
+
     pub fn animating(&self, saver: bool) -> bool {
         if saver {
             return false;
         }
-        self.rest.as_ref().is_some_and(|r| r.closing.is_some() || r.fade_t < 1.0)
+        self.rest
+            .as_ref()
+            .is_some_and(|r| r.closing.is_some() || r.fade_t < 1.0)
     }
 
     pub fn test_break(&mut self, now: f64) {
@@ -110,8 +166,8 @@ impl Protector {
             left = left.min(cfg.long_after as f64 * 60. - self.active.total);
         }
         (
-            left.ceil() as u32,
-            self.active.idle >= 60. || self.suspended.is_some(),
+            left.max(0.0).ceil() as u32,
+            self.active.paused || self.active.idle >= 60. || self.suspended.is_some(),
             self.rest.is_some(),
         )
     }
@@ -122,6 +178,7 @@ impl Protector {
         cfg: &mut EyeSettings,
         away: bool,
         saver: bool,
+        eyes_ui_open: bool,
         monitor: RECT,
         scale: f32,
         services: Option<&Services>,
@@ -146,6 +203,7 @@ impl Protector {
         }
         if !self.enabled {
             self.enabled = true;
+            self.next = now;
             if cfg.sound_start {
                 services::sound::play(Sound::Chime);
             }
@@ -154,22 +212,20 @@ impl Protector {
             if now < self.next {
                 return false;
             }
-            // One sample per second only while enabled, using the app's wake timer.
-            self.next = now + 1.;
             let mut info = LASTINPUTINFO {
                 cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
                 dwTime: 0,
             };
             if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+                self.next = now + 5.0;
                 return false;
             }
             let idle = idle_seconds(unsafe { GetTickCount() }, info.dwTime);
             let video = services::media::VIDEO_PLAYING.load(std::sync::atomic::Ordering::Relaxed);
-            if !self.active.sample(now, idle, video) {
-                return false;
-            }
+            let _ = self.active.sample(now, idle, video);
             let long = cfg.long_after > 0 && self.active.total >= cfg.long_after as f64 * 60.;
             if !long && self.active.short < cfg.minutes.max(1) as f64 * 60. {
+                self.next = now + self.active.next_interval(cfg, eyes_ui_open);
                 return false;
             }
             let duration = if long {
@@ -206,8 +262,9 @@ impl Protector {
             return false;
         };
         let left = (r.start + r.duration - now).max(0.);
+        // GWLP_USERDATA: -1 counting down, 0 ready, 1 Continue, 2 Turn off (Exit), 3 Skip this break.
         let choice = unsafe { GetWindowLongPtrW(o.hwnd, GWLP_USERDATA) };
-        if choice > 0 && r.closing.is_none() && (choice == 2 || left == 0.) {
+        if choice > 0 && r.closing.is_none() && (choice == 2 || choice == 3 || left == 0.) {
             r.closing = Some((now, choice == 2));
         }
         let t = if let Some((at, exit)) = r.closing {
@@ -224,11 +281,14 @@ impl Protector {
                 if r.duration != 5. {
                     self.active.short = 0.;
                 }
+                // A skipped long break must not immediately trigger again.
                 if r.long {
                     self.active.total = 0.;
                 }
                 self.active.last = None;
                 self.active.idle = 0.;
+                self.active.credited_idle = 0.;
+                self.active.paused = false;
                 self.rest = None;
                 self.overlay = None;
                 self.next = now + 1.;
@@ -254,12 +314,19 @@ impl Protector {
             + if anim {
                 0.016
             } else if left > 0. {
-                left.fract().max(0.02)
+                // Reuse the app wakeup only while the break is visible.
+                // Limit the slow aurora to 20 fps and stop it in battery saver.
+                let until_second = if left.fract() == 0. { 1. } else { left.fract() };
+                if saver {
+                    until_second.max(0.02)
+                } else {
+                    until_second.min(1. / FPS).max(0.01)
+                }
             } else {
                 3600.
             };
         let alpha = (t * t * (3. - 2. * t)) as f32;
-        if let Err(e) = o.draw(alpha, left, r) {
+        if let Err(e) = o.draw(alpha, left, r, saver) {
             crate::pwarn!("eye protector overlay draw failed: {e}");
             self.overlay = None;
             self.next = now + 1.;
@@ -272,11 +339,7 @@ impl Protector {
                     r.paused = true;
                 }
             }
-            if if r.long {
-                cfg.sound_long
-            } else {
-                cfg.sound_rest
-            } {
+            if if r.long { cfg.sound_long } else { cfg.sound_rest } {
                 services::sound::play(Sound::Chime);
             }
             r.started = true;
@@ -285,12 +348,243 @@ impl Protector {
     }
 }
 
+// Coordinates are relative to the top centre of the monitor, in DIPs.
+const HEIGHT: f32 = 420.;
+const ACTION: Rect = Rect::new(-150., 202., 124., 40.);
+const DISABLE: Rect = Rect::new(-12., 202., 162., 40.);
+const FPS: f64 = 20.;
+
+fn overlay_bounds(monitor: RECT, scale: f32) -> (RECT, f32) {
+    let w = (monitor.right - monitor.left) as f32;
+    let h = (monitor.bottom - monitor.top) as f32;
+    let zoom = scale.min(w / 540.).min(h / HEIGHT);
+    let bottom = monitor.top + (HEIGHT * zoom).round() as i32;
+    (RECT { bottom, ..monitor }, zoom)
+}
+
+fn button_at(p: Point, state: isize) -> isize {
+    if state > 0 {
+        return 0;
+    }
+    if ACTION.contains(p) {
+        if state == 0 {
+            1
+        } else {
+            3
+        }
+    } else if DISABLE.contains(p) {
+        2
+    } else {
+        0
+    }
+}
+
+fn smooth(x: f32) -> f32 {
+    let t = x.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn fade(y: f32) -> f32 {
+    1. - smooth((y - 168.) / (HEIGHT - 168.))
+}
+
+// Build two soft, half-resolution textures once per break. Panning the transparent
+// curtain independently keeps the horizon stationary and the text easy to read.
+struct Sky {
+    night: Image,
+    lights: Image,
+}
+
+impl Sky {
+    fn new(width: f32) -> Self {
+        let cols = (width / 2.).ceil() as usize;
+        let rows = HEIGHT as usize / 2;
+        let mut night = vec![0; cols * rows * 4];
+        let mut lights = vec![0; (cols + 64) * 128 * 4];
+        for i in 0..cols + 64 {
+            let x = i as f32 * 2. - width / 2.;
+            let u = x / width;
+            let side = smooth((x.abs() - 92.) / 320.);
+            let ridge = |k: f32| {
+                221. + k * 26. - 248. * u.abs()
+                    + 16. * (u * 32. + k * 5.).sin()
+                    + 7. * (x * 0.052 + k).sin()
+                    + 2. * (x * 0.21 + k).cos()
+            };
+            let peaks = [ridge(0.), ridge(1.), ridge(2.)];
+            if i < cols {
+                for j in 0..rows {
+                    let y = j as f32 * 2.;
+                    let haze = side * smooth(y / 165.);
+                    let mut rgb = [9. + 28. * haze, 16. + 67. * haze, 38. + 63. * haze];
+                    for (peak, tint) in peaks
+                        .iter()
+                        .zip([[26., 57., 77.], [17., 38., 59.], [8., 21., 39.]])
+                    {
+                        let f = smooth((y - peak) / 3.) * side;
+                        for k in 0..3 {
+                            rgb[k] += (tint[k] - rgb[k]) * f;
+                        }
+                    }
+                    let a = fade(y);
+                    let p = (j * cols + i) * 4;
+                    night[p..p + 4].copy_from_slice(&[
+                        (rgb[2] * a).round() as u8,
+                        (rgb[1] * a).round() as u8,
+                        (rgb[0] * a).round() as u8,
+                        (255. * a).round() as u8,
+                    ]);
+                }
+            }
+            let x = x - 64.;
+            let u = x / width;
+            let intensity = smooth((x.abs() - 48.) / 292.);
+            let edge = 74. + 36. * (u * 14. + 0.45).sin() + 14. * (u * 34.).cos() + 6. * (u * 55.).sin();
+            let hue = 0.5 + 0.5 * (u * 17. + 0.7).cos();
+            let rays = 0.9 + 0.065 * (x * 0.132).sin() + 0.035 * (x * 0.69).sin();
+            for j in 0..128 {
+                let d = edge - j as f32 * 2.;
+                let glow = |v: f32| 1. / (1. + v * v);
+                let band = 0.40 * glow(d / if d > 0. { 46. } else { 9. })
+                    + 0.18 * glow((d - 7.) / 6.)
+                    + 0.25 * glow((d + 26.) / 40.);
+                let a = intensity * rays * band * smooth((128 - j) as f32 / 52.);
+                let p = (j * (cols + 64) + i) * 4;
+                lights[p..p + 4].copy_from_slice(&[
+                    ((213. + 42. * hue) * a) as u8,
+                    ((223. - 115. * hue) * a) as u8,
+                    ((44. + 90. * hue) * a) as u8,
+                    (255. * a) as u8,
+                ]);
+            }
+        }
+        Self {
+            night: ImageData::new(cols as u32, rows as u32, night),
+            lights: ImageData::new((cols + 64) as u32, 128, lights),
+        }
+    }
+
+    fn draw(&self, c: &mut Canvas, w: f32, t: f32) {
+        c.image(&self.night, Rect::new(0., 0., w, HEIGHT), 0.);
+        let drift = (t * 0.32).sin() * 49.;
+        c.image(
+            &self.lights,
+            Rect::new(drift - 64., -12. + (t * 0.55).sin() * 10., w + 128., 256.),
+            0.,
+        );
+        for i in 1..=(w / 8.) as usize {
+            let n = i as f32;
+            let x = (n * 0.618034).fract() * w;
+            let y = (n * 0.754878).fract() * (168. - 158. * (x / w - 0.5).abs());
+            if (x - w / 2.).abs() < 112. + y * 0.82 {
+                continue;
+            }
+            let pulse = 0.55 + 0.32 * (t * 1.2 + n * 13.).sin();
+            let p = Point::new(x, y);
+            c.fill_circle(p, 0.48 + 0.52 * (n * 0.39).fract(), Color::white(pulse));
+            if i % 17 == 0 {
+                c.fill_radial_glow(p, 10., Color::hex(0xB3F8F9).mul_alpha(pulse * 0.52));
+                c.line(
+                    Point::new(x, y - 3.),
+                    Point::new(x, y + 3.),
+                    Color::white(pulse),
+                    0.8,
+                );
+                c.line(
+                    Point::new(x - 2., y),
+                    Point::new(x + 2., y),
+                    Color::white(pulse),
+                    0.8,
+                );
+            }
+        }
+    }
+}
+
+fn draw_break(c: &mut Canvas, secs: u32, progress: f32, long: bool, t: f32) {
+    let ready = secs == 0;
+    let mint = Color::hex(0x95F5DE);
+    let sun = Point::new(0., 67.);
+    let breath = (t * 0.88).sin() * 0.5 + 0.5;
+    c.fill_radial_glow(sun, 86. + 21. * breath, mint.mul_alpha(0.12 + 0.1 * breath));
+    c.stroke_circle(sun, 48. + 10. * breath, mint.mul_alpha(0.13 * (1. - breath)), 1.);
+    c.fill_circle(sun, 42., Color::hex(0x0E2033));
+    c.ring(sun, 43., 2.8, progress, Color::white(0.2), mint);
+    if ready {
+        c.icon(Icon::Check, Rect::from_center(sun, 36., 36.), mint);
+    } else {
+        let angle = progress * std::f32::consts::TAU;
+        let p = Point::new(43. * angle.sin(), sun.y - 43. * angle.cos());
+        c.fill_radial_glow(p, 13., mint.mul_alpha(0.76));
+        c.fill_circle(p, 3.5, Color::white(1.));
+        let clock = format!("{:02}:{:02}", secs / 60, secs % 60);
+        c.text(
+            &clock,
+            Rect::from_center(sun, 84., 36.),
+            &TextStyle::new(22.)
+                .weight(Weight::Semibold)
+                .center()
+                .color(Color::white(1.)),
+        );
+    }
+    let (title, note) = if ready {
+        ("Welcome back", "Take a breath. Continue whenever you’re ready.")
+    } else if long {
+        (
+            "Time to unwind",
+            "Step away for a while. Stretch gently and relax your shoulders.",
+        )
+    } else {
+        (
+            "Rest your eyes",
+            "Look at something at least 6 m (20 ft) away. Blink gently.",
+        )
+    };
+    c.text(
+        title,
+        Rect::new(-260., 117., 520., 42.),
+        &TextStyle::new(31.)
+            .weight(Weight::Semibold)
+            .center()
+            .color(Color::white(1.)),
+    );
+    c.text(
+        note,
+        Rect::new(-260., 161., 520., 24.),
+        &TextStyle::new(15.).center().color(Color::hex(0xD4E3F1)),
+    );
+    c.fill_rrect(ACTION, 20., if ready { mint } else { Color::white(0.1) });
+    if !ready {
+        c.stroke_rrect(ACTION, 20., Color::white(0.32), 1.);
+    }
+    c.text(
+        if ready { "Continue" } else { "Skip break" },
+        ACTION,
+        &TextStyle::new(14.)
+            .weight(Weight::Semibold)
+            .center()
+            .color(if ready {
+                Color::hex(0x102132)
+            } else {
+                Color::white(1.)
+            }),
+    );
+    c.fill_rrect(DISABLE, 20., Color::white(0.055));
+    c.text(
+        "Turn off reminders",
+        DISABLE,
+        &TextStyle::new(14.).center().color(Color::hex(0xC0CFDF)),
+    );
+}
+
 struct Overlay {
+    bounds: RECT,
     hwnd: HWND,
     gfx: Gfx,
     monitor: RECT,
     scale: f32,
-    paint: Option<(u32, u32)>,
+    sky: Sky,
+    paint: Option<(u32, u32, u32)>,
 }
 impl Drop for Overlay {
     fn drop(&mut self) {
@@ -311,20 +605,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         let _ = GetWindowRect(h, &mut rect);
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);
-        let scale = (rect.bottom - rect.top) as f32 / 280.;
-        let x = (p.x - (rect.left + rect.right) / 2) as f32 / scale;
-        let y = (p.y - rect.top) as f32 / scale;
-        let action = if (148.0..=186.0).contains(&y) {
-            if (-126.0..=12.0).contains(&x) && GetWindowLongPtrW(h, GWLP_USERDATA) == 0 {
-                1
-            } else if (24.0..=126.0).contains(&x) {
-                2
-            } else {
-                0
-            }
-        } else {
-            0
-        };
+        let pos = Point::new(
+            ((p.x - rect.left) as f32 - (rect.right - rect.left) as f32 / 2.) * HEIGHT
+                / (rect.bottom - rect.top) as f32,
+            (p.y - rect.top) as f32 * HEIGHT / (rect.bottom - rect.top) as f32,
+        );
+        let action = button_at(pos, GetWindowLongPtrW(h, GWLP_USERDATA));
         if msg == WM_NCHITTEST {
             return LRESULT(if action > 0 {
                 HTCLIENT as isize
@@ -352,22 +638,23 @@ impl Overlay {
                 hCursor: LoadCursorW(None, IDC_HAND)?,
                 ..Default::default()
             });
+            let (bounds, zoom) = overlay_bounds(monitor, scale);
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 name,
                 w!("Eye protector"),
                 WS_POPUP,
-                monitor.left,
-                monitor.top,
-                monitor.right - monitor.left,
-                (280. * scale).round() as i32,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
                 None,
                 None,
                 instance,
                 None,
             )?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, -1);
-            let gfx = match Gfx::static_window(scale * 96., hwnd) {
+            let gfx = match Gfx::static_window(zoom * 96., hwnd) {
                 Ok(g) => g,
                 Err(e) => {
                     let _ = DestroyWindow(hwnd);
@@ -378,19 +665,23 @@ impl Overlay {
                 hwnd,
                 gfx,
                 monitor,
+                bounds,
                 scale,
+                sky: Sky::new((bounds.right - bounds.left) as f32 / zoom),
                 paint: None,
             })
         }
     }
-    fn draw(&mut self, alpha: f32, left: f64, r: &Rest) -> Result<()> {
+    fn draw(&mut self, alpha: f32, left: f64, r: &Rest, saver: bool) -> Result<()> {
         let secs = left.ceil() as u32;
-        let key = (secs, alpha.to_bits());
+        let elapsed = if saver { 0. } else { (r.duration - left).max(0.) };
+        let frame = (elapsed * FPS).round() as u32;
+        let key = (secs, alpha.to_bits(), frame);
         if self.paint == Some(key) {
             return Ok(());
         }
-        let width = self.monitor.right - self.monitor.left;
-        let height = (280. * self.scale).round() as i32;
+        let width = self.bounds.right - self.bounds.left;
+        let height = self.bounds.bottom - self.bounds.top;
         self.gfx.set_surface(width, height)?;
         let mut c = self.gfx.begin(RECT {
             left: 0,
@@ -398,114 +689,28 @@ impl Overlay {
             right: width,
             bottom: height,
         })?;
-        let w = width as f32 / self.scale;
-        let x = w / 2.;
+        let progress = (1. - left / r.duration).clamp(0., 1.) as f32;
+        let w = width as f32 / c.scale();
+        let t = elapsed as f32;
         c.set_alpha(alpha);
-        let bg = Color::hex(0x000000);
-        let mint = Color::hex(0xA5F2D5);
-        c.fill_rect(Rect::new(0., 0., w, 188.), bg.mul_alpha(0.96));
-        c.fill_path_fade(
-            &crate::pill::shape::segments(Rect::new(0., 188., w, 92.), 0.),
-            bg,
-            188.,
-            280.,
-            0.96 * alpha,
-            0.,
-        );
-        let line = |y, h| Rect::new(0., y, w, h);
-        let title = if secs == 0 {
-            "Ready when you are"
-        } else if r.long {
-            "Take a little time away"
-        } else {
-            "Let your eyes rest"
-        };
-        c.text(
-            title,
-            line(24., 38.),
-            &TextStyle::new(26.)
-                .weight(Weight::Semibold)
-                .color(Color::white(1.))
-                .center(),
-        );
-        let note = if secs == 0 {
-            "Continue to start another session, or exit to turn reminders off."
-        } else if r.long {
-            "Step away from the screen. Relax your shoulders and blink gently."
-        } else {
-            "Look at something at least 6 metres (20 feet) away. Blink naturally."
-        };
-        c.text(
-            note,
-            line(66., 26.),
-            &TextStyle::new(15.).color(Color::white(0.86)).center(),
-        );
-        let track = Rect::new(x - 126., 112., 252., 4.);
-        c.fill_rrect(track, 2., Color::white(0.15));
-        c.fill_rrect(
-            Rect::new(
-                track.x,
-                track.y,
-                track.w * (1. - left / r.duration) as f32,
-                4.,
-            ),
-            2.,
-            mint,
-        );
+        self.sky.draw(&mut c, w, t);
+        c.translate(w / 2., 0.);
+        draw_break(&mut c, secs, progress, r.long, t);
         if secs == 0 && unsafe { GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) } < 0 {
             unsafe {
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             }
         }
-        for (bx, bw, label, primary) in [
-            (
-                x - 126.,
-                138.,
-                if secs == 0 {
-                    "Continue".to_owned()
-                } else {
-                    format!("{:02}:{:02}", secs / 60, secs % 60)
-                },
-                true,
-            ),
-            (x + 24., 102., "Exit".into(), false),
-        ] {
-            let b = Rect::new(bx, 148., bw, 38.);
-            let ready = primary && secs == 0;
-            c.fill_rrect(
-                b,
-                19.,
-                if ready {
-                    mint
-                } else {
-                    Color::white(if primary { 0.045 } else { 0.12 })
-                },
-            );
-            c.text(
-                &label,
-                b,
-                &TextStyle::new(15.)
-                    .weight(Weight::Semibold)
-                    .center()
-                    .color(if ready {
-                        bg
-                    } else if primary {
-                        mint
-                    } else {
-                        Color::white(0.94)
-                    }),
-            );
-        }
         drop(c);
         self.gfx.end()?;
-        self.gfx.present(self.monitor.left, self.monitor.top)?;
+        self.gfx.present(self.bounds.left, self.bounds.top)?;
         if self.paint.is_none() {
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
-                    self.monitor.left,
-                    self.monitor.top,
+                    self.bounds.left,
+                    self.bounds.top,
                     width,
                     height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -526,11 +731,11 @@ mod tests {
         let bounds = RECT {
             left: -30000,
             top: -30000,
-            right: -29040,
-            bottom: -29720,
+            right: -28464,
+            bottom: -29136,
         };
         let mut overlay = Overlay::new(bounds, 1.).unwrap();
-        let rest = Rest {
+        let mut rest = Rest {
             start: 0.,
             duration: 20.,
             long: false,
@@ -539,26 +744,77 @@ mod tests {
             paused: false,
             fade_t: 1.0,
         };
-        for left in [12, 0] {
+        overlay.draw(0.5, 20., &rest, false).unwrap();
+        const WIDTH: usize = 1536;
+        if let Some(path) = std::env::var_os("LUMO_EYES_FRAMES") {
+            use std::io::Write;
+            let mut frames = std::fs::File::create(path).unwrap();
+            for i in 0..160 {
+                overlay.gfx.request_capture(RECT {
+                    left: 0,
+                    top: 0,
+                    right: WIDTH as i32,
+                    bottom: HEIGHT as i32,
+                });
+                overlay.draw(1., 20. - i as f64 / FPS, &rest, false).unwrap();
+                let pixels = overlay.gfx.take_capture();
+                assert_eq!(pixels.len(), WIDTH * HEIGHT as usize * 4);
+                frames.write_all(&pixels).unwrap();
+            }
+        }
+        for left in [12, 719, 0] {
+            rest.long = left > 20;
+            rest.duration = if rest.long { 900. } else { 20. };
             overlay.gfx.request_capture(RECT {
                 left: 0,
                 top: 0,
-                right: 960,
-                bottom: 280,
+                right: WIDTH as i32,
+                bottom: HEIGHT as i32,
             });
-            overlay.draw(1., left as f64, &rest).unwrap();
+            overlay.draw(1., left as f64, &rest, false).unwrap();
             let pixels = overlay.gfx.take_capture();
-            assert_eq!(pixels.len(), 960 * 280 * 4);
-            assert!(pixels[3] > 220 && pixels[pixels.len() - 1] < 10);
+            assert_eq!(pixels.len(), WIDTH * HEIGHT as usize * 4);
+            for x in [0, WIDTH / 2, WIDTH - 1] {
+                let opacity = |y: usize| pixels[(y * WIDTH + x) * 4 + 3];
+                assert!(opacity(0) > 245 && opacity(419) < 3);
+                assert!(opacity(250) > opacity(310) && opacity(310) > opacity(370));
+            }
             if let Some(dir) = std::env::var_os("LUMO_EYES_QA") {
                 crate::png::save_rgba(
                     std::path::PathBuf::from(dir).join(format!("break-{left}.png")),
-                    960,
-                    280,
+                    WIDTH as u32,
+                    HEIGHT as u32,
                     &crate::png::pbgra_to_rgba(&pixels),
                 )
                 .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn break_actions_match_the_visible_buttons() {
+        assert_eq!(button_at(ACTION.center(), -1), 3);
+        assert_eq!(button_at(ACTION.center(), 0), 1);
+        assert_eq!(button_at(ACTION.center(), 3), 0);
+        for state in [-1, 0] {
+            assert_eq!(button_at(DISABLE.center(), state), 2);
+            assert_eq!(button_at(Point::new(518., 95.), state), 0);
+            assert_eq!(button_at(Point::new(-18., 205.), state), 0);
+        }
+        for scale in [1., 1.25, 1.5, 2.] {
+            let monitor = RECT {
+                left: -1080,
+                top: -100,
+                right: 0,
+                bottom: 700,
+            };
+            let (b, _) = overlay_bounds(monitor, scale);
+            assert_eq!(
+                (b.left, b.top, b.right),
+                (monitor.left, monitor.top, monitor.right)
+            );
+            assert!(b.top >= monitor.top && b.bottom <= monitor.bottom);
+            assert!((b.left + b.right - monitor.left - monitor.right).abs() <= 1);
         }
     }
 
@@ -597,10 +853,7 @@ mod tests {
         }
         let cfg = EyeSettings::default();
         assert_eq!(a.short, 60. * cfg.minutes as f64);
-        assert_eq!(
-            (cfg.seconds, cfg.long_after, cfg.long_minutes),
-            (20, 120, 15)
-        );
+        assert_eq!((cfg.seconds, cfg.long_after, cfg.long_minutes), (20, 120, 15));
         assert!(!cfg.enabled && !cfg.sound_start && !cfg.sound_rest && !cfg.sound_long);
     }
 
@@ -614,19 +867,101 @@ mod tests {
     #[test]
     fn protector_handles_saver_mode_without_animating() {
         let mut p = Protector::default();
-        let mut cfg = EyeSettings { enabled: true, ..Default::default() };
-        let monitor = RECT { left: -30000, top: -30000, right: -29040, bottom: -29720 };
+        let mut cfg = EyeSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let monitor = RECT {
+            left: -30000,
+            top: -30000,
+            right: -29040,
+            bottom: -29720,
+        };
         p.test_break(10.0);
-        let _ = p.tick(10.1, &mut cfg, false, true, monitor, 1.0, None);
+        let _ = p.tick(10.1, &mut cfg, false, true, false, monitor, 1.0, None);
         assert!(!p.animating(true));
         if let Some(o) = p.overlay.as_ref() {
             assert_eq!(unsafe { GetWindowLongPtrW(o.hwnd, GWLP_USERDATA) }, -1);
-            unsafe { SetWindowLongPtrW(o.hwnd, GWLP_USERDATA, 2); }
+            unsafe {
+                SetWindowLongPtrW(o.hwnd, GWLP_USERDATA, 2);
+            }
         }
-        let exited = p.tick(10.2, &mut cfg, false, true, monitor, 1.0, None);
+        let exited = p.tick(10.2, &mut cfg, false, true, false, monitor, 1.0, None);
         if p.overlay.is_none() {
             assert!(exited);
             assert!(!cfg.enabled);
         }
+    }
+
+    #[test]
+    fn delayed_tick_and_adaptive_intervals_work_efficiently() {
+        let cfg = EyeSettings::default();
+        let mut a = Active::default();
+        assert!(!a.sample(0.0, 0.0, false));
+        // A 70s delayed tick caps cleanly at 60s instead of dropping all progress.
+        assert!(a.sample(70.0, 0.0, false));
+        assert_eq!(a.short, 60.0);
+        // Background wakes sleep up to 5s when far from the break.
+        assert_eq!(a.next_interval(&cfg, false), 5.0);
+        // Settings UI open keeps live 1s countdown cadence.
+        assert_eq!(a.next_interval(&cfg, true), 1.0);
+        // Nearly due break wakes accurately right at the deadline.
+        a.short = cfg.minutes as f64 * 60.0 - 1.5;
+        assert!((a.next_interval(&cfg, false) - 1.5).abs() < 1e-6);
+        // Long idle pauses and sleeps at 15s.
+        a.sample(400.0, 320.0, false);
+        assert_eq!((a.short, a.total, a.paused), (0.0, 0.0, true));
+        assert_eq!(a.next_interval(&cfg, false), 15.0);
+    }
+
+    #[test]
+    fn skipping_a_long_break_does_not_reopen_it() {
+        let mut p = Protector::default();
+        let mut cfg = EyeSettings {
+            enabled: true,
+            long_after: 60,
+            ..Default::default()
+        };
+        let monitor = RECT {
+            left: -30000,
+            top: -30000,
+            right: -29040,
+            bottom: -29720,
+        };
+        p.active.total = 3600.;
+        p.tick(10., &mut cfg, false, true, false, monitor, 1., None);
+        assert!(p.rest.as_ref().unwrap().long);
+        unsafe {
+            SetWindowLongPtrW(p.overlay.as_ref().unwrap().hwnd, GWLP_USERDATA, 3);
+        }
+        p.tick(10.1, &mut cfg, false, true, false, monitor, 1., None);
+        p.tick(12., &mut cfg, false, true, false, monitor, 1., None);
+        assert!(cfg.enabled && p.rest.is_none());
+    }
+
+    #[test]
+    fn skip_dismisses_break_without_disabling_protector() {
+        let mut p = Protector::default();
+        let mut cfg = EyeSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        let monitor = RECT {
+            left: -30000,
+            top: -30000,
+            right: -29040,
+            bottom: -29720,
+        };
+        p.test_break(10.0);
+        let _ = p.tick(10.1, &mut cfg, false, true, false, monitor, 1.0, None);
+        if let Some(o) = p.overlay.as_ref() {
+            unsafe {
+                SetWindowLongPtrW(o.hwnd, GWLP_USERDATA, 3);
+            }
+        }
+        let exited = p.tick(10.2, &mut cfg, false, true, false, monitor, 1.0, None);
+        assert!(!exited);
+        assert!(cfg.enabled, "Skip must keep Eye protector enabled");
+        assert!(p.rest.is_none());
     }
 }
