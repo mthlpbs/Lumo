@@ -23,7 +23,7 @@ from version import validate
 
 SOURCE = 'mthlpbs/Lumo'
 PACKAGE_ID = 'mthlpbs.Lumo'
-SCHEMA = '1.6.0'
+SCHEMA = '1.28.0'
 MAX_ASSET = 64 * 1024 * 1024
 
 
@@ -142,7 +142,7 @@ def manifests(version, tag, setup, portable):
                  'UpgradeBehavior': 'install',
                  'InstallerSwitches': {'Silent': '/S', 'SilentWithProgress': '/S'},
                  'AppsAndFeaturesEntries': [{'DisplayName': 'Lumo', 'Publisher': 'mthlpbs',
-                                            'DisplayVersion': version, 'ProductCode': 'Lumo'}],
+                                            'ProductCode': 'Lumo'}],
                  'Installers': [{'Architecture': 'x64', 'InstallerUrl': setup['url'],
                                  'InstallerSha256': setup['sha256'].upper()}],
                  'ManifestType': 'installer', 'ManifestVersion': SCHEMA}

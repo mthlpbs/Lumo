@@ -10,6 +10,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import package_managers as pm
@@ -33,6 +34,20 @@ def fixture(tag='2026.1109.1', exe=b'fixture'):
 
 
 class ManifestTests(unittest.TestCase):
+    def test_generated_winget_schema(self):
+        release, _, fetch = fixture()
+        tag = release['tag_name']
+        assets = pm.release_assets(release, tag, fetch)
+        with tempfile.TemporaryDirectory() as temp, patch.object(pm, 'github', return_value=release), \
+                patch.object(pm, 'release_assets', return_value=assets):
+            _, directory = pm.generate(tag, Path(temp))
+            for suffix, kind in [('yaml', 'version'), ('installer.yaml', 'installer'),
+                                 ('locale.en-US.yaml', 'defaultLocale')]:
+                lines = (directory / f'mthlpbs.Lumo.{suffix}').read_text(encoding='utf-8').splitlines()
+                self.assertEqual(lines[0], '# yaml-language-server: $schema='
+                                 f'https://aka.ms/winget-manifest.{kind}.1.28.0.schema.json')
+                self.assertIn('ManifestVersion: "1.28.0"', lines)
+
     def test_separate_static_installer(self):
         release, data, fetch = fixture(exe=b'VCRUNTIME140.dll\x00')
         tag = release['tag_name']
@@ -104,6 +119,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(installer['InstallerType'], 'nullsoft')
             self.assertEqual(installer['Scope'], 'user')
             self.assertEqual(installer['AppsAndFeaturesEntries'][0]['ProductCode'], 'Lumo')
+            self.assertNotIn('DisplayVersion', installer['AppsAndFeaturesEntries'][0])
             self.assertEqual(installer['Installers'][0]['InstallerSha256'], hashlib.sha256(data[f'Lumo-Setup-{version}.exe']).hexdigest().upper())
             self.assertIn(f'/download/{tag}/', scoop['architecture']['64bit']['url'])
             self.assertEqual(scoop['extract_dir'], 'Lumo')
